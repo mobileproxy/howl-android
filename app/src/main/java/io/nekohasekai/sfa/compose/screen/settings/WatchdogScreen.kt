@@ -195,7 +195,7 @@ private suspend fun shareCoreLog(context: Context) {
             // по времени в одну хронологию — так при разборе видно и что решало приложение, и
             // что происходило в ядре, в одном потоке.
             val target = File(context.cacheDir, "howl-log.txt")
-            target.writeText(AppEventLog.merged())
+            target.writeText(AppEventLog.prepareExport())
             target
         }.getOrNull()
     } ?: return

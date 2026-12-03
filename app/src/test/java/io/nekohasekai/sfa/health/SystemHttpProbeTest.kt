@@ -63,6 +63,17 @@ class SystemHttpProbeTest {
         assertEquals(success, listOf(unavailable, success).bestRouteFinding())
         assertEquals(unavailable, listOf(failure, unavailable).bestRouteFinding())
     }
+    @Test fun independentHttpsFailuresDoNotBecomeAnExitFailure() = runBlocking {
+        val controls = listOf("first.invalid" to 503, "second.invalid" to 502).map { (host, status) ->
+            SystemHttpProbe(resolve = {}, open = { Reply(status) }, url = URL("https://$host/generate_204")).run()
+        }
+        val best = requireNotNull(controls.bestRouteFinding())
+        val verdict = ConnectionHealth.classify(HealthEvidence(selected = ProbeFinding.Responded, tls = ProbeFinding.Responded,
+            systemDns = best.dns, systemHttp = best.http, vpnHttpRequired = true))
+        assertTrue(controls.all { it.outcome == WatchdogProbeResult.NoResponse })
+        assertEquals(HealthState.Partial, verdict.state)
+        assertEquals(HealthCause.HttpsRequestFailed, verdict.cause)
+    }
     @Test fun handshakeAndTransportFailuresDoNotBecomeDnsFailures() = runBlocking {
         val handshake = SystemHttpProbe(resolve = {}, open = { Reply(error = SSLHandshakeException("fixture secret")) }).run()
         assertEquals(HttpFinding.HandshakeFailure, handshake.http)

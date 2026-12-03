@@ -7,6 +7,68 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WatchdogCheckGateTest {
+    private fun spentReloadBudget() = WatchdogRestartBackoff().apply {
+        repeat(2) { started() }
+        exhausted(0)
+    }
+
+    @Test fun returningPhysicalNetworkRechecksTunnelEvenWithSpentReloadBudget() = runTest {
+        val backoff = spentReloadBudget()
+        var physicalNetwork = false
+        var verified = false
+        val gate = WatchdogCheckGate(backgroundScope, 0, { 60_000 }) {
+            if (physicalNetwork && combineRouteProbes(WatchdogProbeResult.Reachable, WatchdogProbeResult.Reachable) ==
+                WatchdogProbeResult.Reachable) {
+                verified = true
+                backoff.reset()
+            }
+        }
+        runCurrent()
+        assertFalse(verified)
+        assertFalse(backoff.scheduleIfIdle(currentTime))
+        physicalNetwork = true
+        backoff.networkChanged()
+        backgroundScope.launch {
+            delay(WatchdogRules.networkCheckWaitMs(20_000, untilResumeMs = 0))
+            gate.request("network returned")
+        }
+        advanceTimeBy(4_999)
+        runCurrent()
+        assertFalse(verified)
+        advanceTimeBy(1)
+        runCurrent()
+        assertTrue(verified)
+        assertTrue(backoff.scheduleIfIdle(currentTime))
+        gate.close()
+    }
+
+    @Test fun wifiHandoffClearsOldSearchDelayAndConfirmsReserveAfterReloadSettles() = runTest {
+        val backoff = spentReloadBudget()
+        var result: ReserveSearchOutcome? = null
+        val gate = WatchdogCheckGate(backgroundScope, 0, { 60_000 }) { trigger ->
+            if (trigger == "Wi-Fi" && backoff.maySearch(currentTime)) {
+                result = searchWatchdogReserves(listOf("wifi-reserve"), emptySet(), current = { true },
+                    measure = { group, _ -> group.map { ReserveMeasurement(it, 25, true) } },
+                    apply = { combineRouteProbes(WatchdogProbeResult.Reachable, WatchdogProbeResult.Reachable) })
+            }
+        }
+        runCurrent()
+        assertFalse(backoff.maySearch(currentTime))
+        backoff.networkChanged()
+        assertFalse(backoff.scheduleIfIdle(currentTime))
+        backgroundScope.launch {
+            delay(WatchdogRules.networkCheckWaitMs(20_000, untilResumeMs = 8_000))
+            gate.request("Wi-Fi")
+        }
+        advanceTimeBy(7_999)
+        runCurrent()
+        assertNull(result)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(ReserveSearchOutcome.Recovered, result)
+        gate.close()
+    }
+
     @Test fun startupKeepsOnlyTheLatestSignalWithoutSkippingTheFirstCheck() = runTest {
         val calls = mutableListOf<String>()
         val gate = WatchdogCheckGate(backgroundScope, 1000, { 90_000 }) { calls.add(it) }

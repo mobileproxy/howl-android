@@ -18,6 +18,13 @@ data class ReliabilityReport(val health: HealthSnapshot, val nowElapsedMs: Long,
         val service = lifecycle?.let {
             JSONObject().put("startKind", it.startKind.name).put("plannedStop", it.plannedStop.name)
                 .put("previousExitKind", previousExit.kind.name).put("previousExitReason", previousExit.reason.name)
+                .put("previousExitStatus", previousExit.exitStatus ?: JSONObject.NULL)
+                .put("previousSessionAgeMs", previousExit.previousSessionAgeMs ?: JSONObject.NULL)
+                .put("previousExitSinceNetworkChangeMs", previousExit.sinceNetworkChangeMs ?: JSONObject.NULL)
+                .put("previousExitSinceDozeChangeMs", previousExit.sinceDozeChangeMs ?: JSONObject.NULL)
+                .put("coreReadyMs", it.startup.coreReadyMs ?: JSONObject.NULL)
+                .put("serviceReadyMs", it.startup.serviceReadyMs ?: JSONObject.NULL)
+                .put("firstVerifiedVpnMs", it.startup.firstVerifiedVpnMs ?: JSONObject.NULL)
                 .put("serviceAttempts", it.service.attempts).put("serviceSuccesses", it.service.successes)
                 .put("serviceCancelled", it.service.cancelled).put("serviceLastDurationMs", it.service.lastDurationMs ?: JSONObject.NULL)
                 .put("networkAttempts", it.network.attempts).put("networkSuccesses", it.network.successes)

@@ -212,6 +212,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 stopAndAlert(Alert.CreateService, startupMessage(e))
                 return
             }
+            AndroidLifecycleDiagnostics.coreReady()
 
             if (commandServer.needWIFIState()) {
                 val wifiPermission =
@@ -232,7 +233,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 status.value = Status.Started
                 activeInstance = this@BoxService
                 running = true
-                AndroidLifecycleDiagnostics.serviceRunning()
+                AndroidLifecycleDiagnostics.serviceRunning(usesVpn)
                 ServiceGuard.schedule()
                 notification.show(lastProfileName, R.string.status_started)
                 notification.start()
@@ -484,18 +485,20 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
     @RequiresApi(Build.VERSION_CODES.M)
     private fun serviceUpdateIdleMode() {
+        val idle = Application.powerManager.isDeviceIdleMode
+        AndroidLifecycleDiagnostics.dozeChanged(idle)
         // ★ Вход/выход из Doze — в журнал. Это единственный способ отличить «сторож сломался» от
         // «система усыпила телефон и придержала будильники»: паузы между проверками должны
         // совпадать именно с окнами Doze.
         AppEventLog.log(
             "питание",
-            if (Application.powerManager.isDeviceIdleMode) {
+            if (idle) {
                 "телефон уснул (Doze) — система придерживает фоновые проверки"
             } else {
                 "телефон проснулся (вышли из Doze)"
             },
         )
-        if (Application.powerManager.isDeviceIdleMode) {
+        if (idle) {
             commandServer.pause()
         } else {
             commandServer.wake()

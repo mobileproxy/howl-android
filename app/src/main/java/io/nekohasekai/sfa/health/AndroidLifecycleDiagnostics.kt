@@ -25,6 +25,8 @@ object AndroidLifecycleDiagnostics {
     private var previous = ExitAssessment()
     private var serviceTicket: RestorationTicket? = null
     private var networkTicket: RestorationTicket? = null
+    private var vpnMode = false
+    private var idleMode: Boolean? = null
     private var context: HealthContext? = null
     private var revision = 0L
     private var lifecycleRevision = 0L
@@ -66,6 +68,8 @@ object AndroidLifecycleDiagnostics {
             recent.clear()
             serviceTicket = ledger?.beginServiceRestoration(elapsed)
             networkTicket = ledger?.beginNetworkRestoration(elapsed)
+            vpnMode = false
+            idleMode = null
             persistMarker()
             logs.trySend("startKind=${kind.name} previousExitKind=${previous.kind.name} previousExitReason=${previous.reason.name}")
             if (Build.VERSION.SDK_INT >= 30 && previous.kind == ExitAssessmentKind.UNKNOWN && prior != null) {
@@ -78,7 +82,13 @@ object AndroidLifecycleDiagnostics {
                         synchronized(this@AndroidLifecycleDiagnostics) {
                             if (marker?.sessionId == created.sessionId && marker?.plannedStop == PlannedStop.ACTIVE && isActive) {
                                 previous = assessment
-                                logs.trySend("previousExitKind=${assessment.kind.name} previousExitReason=${assessment.reason.name}")
+                                logs.trySend(buildString {
+                                    append("previousExitKind=${assessment.kind.name} previousExitReason=${assessment.reason.name}")
+                                    assessment.exitStatus?.let { append(" previousExitStatus=$it") }
+                                    assessment.previousSessionAgeMs?.let { append(" previousSessionAgeMs=$it") }
+                                    assessment.sinceNetworkChangeMs?.let { append(" previousExitSinceNetworkChangeMs=$it") }
+                                    assessment.sinceDozeChangeMs?.let { append(" previousExitSinceDozeChangeMs=$it") }
+                                })
                             }
                         }
                     }
@@ -89,7 +99,7 @@ object AndroidLifecycleDiagnostics {
     @androidx.annotation.RequiresApi(30)
     private fun readHistory(pid: Int): List<ProcessExitRecord> = Application.application.getSystemService(ActivityManager::class.java)
         .getHistoricalProcessExitReasons(null, pid, 32).take(32).map {
-            ProcessExitRecord(it.pid, it.processName, it.timestamp, when (it.reason) {
+            val reason = when (it.reason) {
                 ApplicationExitInfo.REASON_EXIT_SELF -> ExitReason.EXIT_SELF
                 ApplicationExitInfo.REASON_SIGNALED -> ExitReason.SIGNALED
                 ApplicationExitInfo.REASON_LOW_MEMORY -> ExitReason.LOW_MEMORY
@@ -103,15 +113,54 @@ object AndroidLifecycleDiagnostics {
                 ApplicationExitInfo.REASON_USER_STOPPED -> ExitReason.USER_STOPPED
                 ApplicationExitInfo.REASON_DEPENDENCY_DIED -> ExitReason.DEPENDENCY_DIED
                 ApplicationExitInfo.REASON_OTHER -> ExitReason.OTHER
+                ApplicationExitInfo.REASON_FREEZER ->
+                    if (Build.VERSION.SDK_INT >= 33) ExitReason.FREEZER else ExitReason.UNKNOWN
+                ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE ->
+                    if (Build.VERSION.SDK_INT >= 34) ExitReason.PACKAGE_STATE_CHANGE else ExitReason.UNKNOWN
+                ApplicationExitInfo.REASON_PACKAGE_UPDATED ->
+                    if (Build.VERSION.SDK_INT >= 34) ExitReason.PACKAGE_UPDATED else ExitReason.UNKNOWN
                 else -> ExitReason.UNKNOWN
-            })
+            }
+            val status = when (reason) {
+                ExitReason.SIGNALED, ExitReason.EXIT_SELF -> it.status
+                else -> null
+            }
+            ProcessExitRecord(it.pid, it.processName, it.timestamp, reason, status)
         }
     private fun persistMarker() {
         marker?.let { ServiceSessionMarkerCodec.encode(it) }?.let { markerWrites.trySend(it) }
     }
-    @Synchronized fun serviceRunning() {
-        serviceTicket?.let { ledger?.serviceRunning(it, SystemClock.elapsedRealtime()) }
+    @Synchronized fun coreReady() {
+        val active = ledger ?: return
+        if (active.coreReady(SystemClock.elapsedRealtime())) {
+            logs.trySend("serviceMilestone=CORE_READY elapsedMs=${active.snapshot().startup.coreReadyMs}")
+        }
+    }
+
+    @Synchronized fun serviceRunning(usesVpn: Boolean) {
+        val active = ledger ?: return
+        val pending = serviceTicket ?: return
+        if (!active.serviceRunning(pending, SystemClock.elapsedRealtime())) return
         serviceTicket = null
+        vpnMode = usesVpn
+        logs.trySend("serviceMilestone=SERVICE_READY elapsedMs=${active.snapshot().startup.serviceReadyMs}")
+    }
+
+    @Synchronized fun physicalNetworkChanged() {
+        val current = marker ?: return
+        if (current.plannedStop != PlannedStop.ACTIVE && current.plannedStop != PlannedStop.RELOAD) return
+        val now = SystemClock.elapsedRealtime()
+        marker = current.copy(lastNetworkChangeElapsedMs = now)
+        persistMarker()
+        networkTicket = ledger?.newNetworkPath(now)
+    }
+
+    @Synchronized fun dozeChanged(idle: Boolean) {
+        val current = marker ?: return
+        if (idleMode == idle || (current.plannedStop != PlannedStop.ACTIVE && current.plannedStop != PlannedStop.RELOAD)) return
+        idleMode = idle
+        marker = current.copy(lastDozeChangeElapsedMs = SystemClock.elapsedRealtime())
+        persistMarker()
     }
     @Synchronized fun plannedReload() {
         marker = marker?.copy(plannedStop = PlannedStop.RELOAD)
@@ -130,6 +179,8 @@ object AndroidLifecycleDiagnostics {
     }
     @Synchronized fun observation(observation: HealthObservation, snapshot: HealthSnapshot, attempted: Boolean = false) {
         if (snapshot.context != observation.context) return
+        val available = snapshot.assessment.state == HealthState.Available
+        if (available && (snapshot.checking || (snapshot.checkedAt ?: -1L) < observation.startedAt)) return
         if (context != observation.context) {
             // Our automatic soft selection changes only selected; keep the active recovery episode.
             // Network/profile/config/manual changes cancel the old scope rather than attributing it to the new one.
@@ -138,7 +189,6 @@ object AndroidLifecycleDiagnostics {
         }
         val now = SystemClock.elapsedRealtime()
         val assessment = snapshot.assessment
-        val available = assessment.state == HealthState.Available
         val cause = when (assessment.cause) {
             HealthCause.None -> RecoveryCause.NONE
             HealthCause.NoPhysicalNetwork -> RecoveryCause.NO_PHYSICAL_NETWORK
@@ -153,10 +203,22 @@ object AndroidLifecycleDiagnostics {
             HealthCause.ProfileInvalid -> RecoveryCause.PROFILE_INVALID
             HealthCause.EvidenceExpired -> RecoveryCause.EVIDENCE_EXPIRED
         }
-        if (available) {
-            networkTicket?.let { ledger?.networkConnected(it, observation.startedAt, now) }
-            networkTicket = null
-        } else if (networkTicket == null) networkTicket = ledger?.beginNetworkRestoration(now)
+        val verifiedVpn = vpnMode && assessment.httpStatusKnown
+        if (available && (!vpnMode || verifiedVpn)) {
+            val active = ledger
+            val pending = networkTicket
+            if (active != null && pending != null) {
+                val firstVpnWasPending = active.snapshot().startup.firstVerifiedVpnMs == null
+                if (active.networkConnected(pending, observation.startedAt, now, verifiedVpn = verifiedVpn)) {
+                    networkTicket = null
+                    val timings = active.snapshot()
+                    if (verifiedVpn) logs.trySend("networkRestoration=VPN_VERIFIED elapsedMs=${timings.network.lastDurationMs}")
+                    if (firstVpnWasPending) timings.startup.firstVerifiedVpnMs?.let {
+                        logs.trySend("serviceMilestone=FIRST_VPN_VERIFIED elapsedMs=$it")
+                    }
+                }
+            }
+        } else if (!available && networkTicket == null) networkTicket = ledger?.beginNetworkRestoration(now)
         record(diagnostics?.transition(revision, cause,
             if (available) RecoveryResult.RECOVERED else if (assessment.state in setOf(HealthState.Unverified, HealthState.CheckUnavailable)) RecoveryResult.UNAVAILABLE else RecoveryResult.FAILED,
             now, attempted).orEmpty())

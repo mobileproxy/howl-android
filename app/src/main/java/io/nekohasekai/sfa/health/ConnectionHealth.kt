@@ -14,7 +14,7 @@ data class HealthEvidence(val hasNetwork: Boolean = true, val captiveHint: Boole
     val physical: ProbeFinding = ProbeFinding.NotChecked, val selected: ProbeFinding = ProbeFinding.NotChecked,
     val systemDns: DnsFinding = DnsFinding.Unknown, val systemHttp: HttpFinding = HttpFinding.Unknown,
     val tls: ProbeFinding = ProbeFinding.NotChecked, val oldTraffic: Boolean = false,
-    val vpnTarget: Boolean = true, val profileError: Boolean = false)
+    val vpnTarget: Boolean = true, val profileError: Boolean = false, val vpnHttpRequired: Boolean = false)
 data class HealthAssessment(val state: HealthState = HealthState.Unverified, val cause: HealthCause = HealthCause.None,
     val systemCause: HealthCause = HealthCause.None, val scope: HealthScope = HealthScope.None, val httpStatusKnown: Boolean = false)
 data class HealthObservation(val context: HealthContext, val revision: Long, val startedAt: Long)
@@ -22,26 +22,31 @@ data class HealthSnapshot(val context: HealthContext? = null, val assessment: He
     val checkedAt: Long? = null, val checking: Boolean = false, val temporaryFallback: Boolean = false)
 object ConnectionHealth {
     fun classify(evidence: HealthEvidence): HealthAssessment {
-        // This resolver/HTTPS path can intentionally bypass VPN under the profile policy.
-        // It is useful evidence about the system check, never proof of profile DNS failure.
+        // The system check follows routing rules. A failed lookup alone does not identify a broken resolver.
         val systemCause = when {
             evidence.systemDns == DnsFinding.Failed -> HealthCause.SystemNameResolution
             evidence.systemHttp == HttpFinding.HandshakeFailure -> HealthCause.TlsHandshakeFailed
             evidence.systemHttp in setOf(HttpFinding.UnexpectedStatus, HttpFinding.TransportFailure) -> HealthCause.HttpsRequestFailed
             else -> HealthCause.None
         }
+        val verifiedHttp = evidence.vpnHttpRequired && evidence.systemHttp == HttpFinding.Expected
         fun result(state: HealthState, cause: HealthCause = HealthCause.None, scope: HealthScope = HealthScope.None) =
-            HealthAssessment(state, cause, systemCause, scope)
+            HealthAssessment(state, cause, systemCause, scope, verifiedHttp)
         return when {
             evidence.profileError -> result(HealthState.ProfileProblem, HealthCause.ProfileInvalid)
             !evidence.hasNetwork -> result(HealthState.NoNetwork, HealthCause.NoPhysicalNetwork)
             !evidence.vpnTarget -> result(HealthState.Unverified, HealthCause.UnsupportedExit)
+            evidence.captiveHint && !verifiedHttp && (evidence.vpnHttpRequired || evidence.selected != ProbeFinding.Responded) ->
+                result(HealthState.Captive, HealthCause.CaptiveNetwork)
+            evidence.vpnHttpRequired && evidence.selected == ProbeFinding.Responded && !verifiedHttp ->
+                result(HealthState.Partial, systemCause.takeUnless { it == HealthCause.None } ?: HealthCause.ProbeUnavailable,
+                    HealthScope.SelectedExitResponse)
             // Opaque native success says only that this selected exit answered. It
             // does not prove an HTTP status, all routes, every site or UDP traffic.
             evidence.selected == ProbeFinding.Responded -> result(HealthState.Available, scope = HealthScope.SelectedExitResponse)
-            evidence.captiveHint -> result(HealthState.Captive, HealthCause.CaptiveNetwork)
             evidence.selected == ProbeFinding.Unavailable -> result(HealthState.CheckUnavailable, HealthCause.ProbeUnavailable)
-            evidence.selected == ProbeFinding.Failed && evidence.oldTraffic -> result(HealthState.Partial, HealthCause.SelectedRequestsFailed)
+            evidence.selected == ProbeFinding.Failed && (evidence.oldTraffic || verifiedHttp) ->
+                result(HealthState.Partial, HealthCause.SelectedRequestsFailed)
             evidence.selected == ProbeFinding.Failed && evidence.physical == ProbeFinding.Failed -> result(HealthState.NoInternet, HealthCause.PhysicalRequestsFailed)
             evidence.selected == ProbeFinding.Failed -> result(HealthState.RequestsFailed, HealthCause.SelectedRequestsFailed)
             else -> result(HealthState.Unverified)

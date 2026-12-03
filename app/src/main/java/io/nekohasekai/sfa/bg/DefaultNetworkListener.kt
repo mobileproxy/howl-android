@@ -22,6 +22,7 @@ package io.nekohasekai.sfa.bg
 
 import android.annotation.TargetApi
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -34,92 +35,105 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.ObsoleteCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.actor
 import kotlinx.coroutines.runBlocking
 
 object DefaultNetworkListener {
     private sealed class NetworkMessage {
-        class Start(val key: Any, val listener: (Network?) -> Unit) : NetworkMessage()
+        class Start(
+            val key: Any,
+            val listener: (PhysicalNetworkSnapshot<Network, LinkProperties>) -> Unit,
+        ) : NetworkMessage()
 
         class Get : NetworkMessage() {
             val response = CompletableDeferred<Network>()
         }
 
         class Stop(val key: Any) : NetworkMessage()
-
         class Put(val network: Network) : NetworkMessage()
-
-        class Update(val network: Network) : NetworkMessage()
-
+        class Capabilities(val network: Network, val validated: Boolean, val captivePortal: Boolean) : NetworkMessage()
+        class Link(val network: Network, val link: LinkProperties) : NetworkMessage()
         class Lost(val network: Network) : NetworkMessage()
+        class Run(val action: () -> Unit) : NetworkMessage()
     }
 
     @OptIn(DelicateCoroutinesApi::class, ObsoleteCoroutinesApi::class)
     private val networkActor =
-        GlobalScope.actor<NetworkMessage>(Dispatchers.Unconfined) {
-            val listeners = mutableMapOf<Any, (Network?) -> Unit>()
-            var network: Network? = null
+        GlobalScope.actor<NetworkMessage>(Dispatchers.IO, capacity = Channel.UNLIMITED) {
+            val listeners = mutableMapOf<Any, (PhysicalNetworkSnapshot<Network, LinkProperties>) -> Unit>()
+            var snapshot = PhysicalNetworkSnapshot<Network, LinkProperties>()
             val pendingRequests = arrayListOf<NetworkMessage.Get>()
+            fun update(next: PhysicalNetworkSnapshot<Network, LinkProperties>) {
+                if (snapshot == next) return
+                snapshot = next
+                listeners.values.forEach { it(next) }
+            }
             for (message in channel) {
                 when (message) {
                     is NetworkMessage.Start -> {
                         if (listeners.isEmpty()) register()
                         listeners[message.key] = message.listener
-                        if (network != null) message.listener(network)
+                        if (snapshot.network != null) message.listener(snapshot)
                     }
 
-                    is NetworkMessage.Get -> {
-                        check(listeners.isNotEmpty()) { "Getting network without any listeners is not supported" }
-                        if (network == null) {
-                            pendingRequests += message
-                        } else {
-                            message.response.complete(
-                                network,
-                            )
-                        }
+                    is NetworkMessage.Get -> when {
+                        listeners.isEmpty() ->
+                            message.response.completeExceptionally(IllegalStateException("Missing network listener"))
+                        snapshot.network == null -> pendingRequests += message
+                        else -> snapshot.network?.let { message.response.complete(it) }
                     }
 
-                    is NetworkMessage.Stop ->
-                        if (listeners.isNotEmpty() &&
-                            // was not empty
-                            listeners.remove(message.key) != null &&
-                            listeners.isEmpty()
-                        ) {
-                            network = null
+                    is NetworkMessage.Stop -> {
+                        if (listeners.remove(message.key) != null && listeners.isEmpty()) {
+                            snapshot = PhysicalNetworkSnapshot()
+                            pendingRequests.forEach { it.response.cancel() }
+                            pendingRequests.clear()
                             unregister()
                         }
-
-                    is NetworkMessage.Put -> {
-                        network = message.network
-                        pendingRequests.forEach { it.response.complete(message.network) }
-                        pendingRequests.clear()
-                        listeners.values.forEach { it(network) }
                     }
 
-                    is NetworkMessage.Update ->
-                        if (network == message.network) {
-                            listeners.values.forEach {
-                                it(
-                                    network,
-                                )
+                    is NetworkMessage.Put -> {
+                        if (listeners.isEmpty()) continue
+                        pendingRequests.forEach { it.response.complete(message.network) }
+                        pendingRequests.clear()
+                        var next = snapshot.available(message.network)
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                            // API 24/25 do not guarantee initial link/capability callbacks.
+                            val manager = Application.connectivity
+                            next = next.withLink(message.network, manager.getLinkProperties(message.network))
+                            manager.getNetworkCapabilities(message.network)?.let {
+                                next = next.withCapabilities(message.network,
+                                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL))
                             }
                         }
+                        update(next)
+                    }
 
-                    is NetworkMessage.Lost ->
-                        if (network == message.network) {
-                            network = null
-                            listeners.values.forEach { it(null) }
-                        }
+                    is NetworkMessage.Capabilities ->
+                        update(snapshot.withCapabilities(message.network, message.validated, message.captivePortal))
+                    is NetworkMessage.Link -> update(snapshot.withLink(message.network, message.link))
+                    is NetworkMessage.Lost -> update(snapshot.lost(message.network))
+                    is NetworkMessage.Run -> message.action()
                 }
             }
         }
 
-    suspend fun start(key: Any, listener: (Network?) -> Unit) = networkActor.send(
-        NetworkMessage.Start(
-            key,
-            listener,
-        ),
-    )
+    suspend fun start(key: Any, listener: (Network?) -> Unit) {
+        var previous: Network? = null
+        startSnapshots(key) { snapshot ->
+            if (previous != snapshot.network) {
+                previous = snapshot.network
+                listener(snapshot.network)
+            }
+        }
+    }
+
+    internal suspend fun startSnapshots(
+        key: Any,
+        listener: (PhysicalNetworkSnapshot<Network, LinkProperties>) -> Unit,
+    ) = networkActor.send(NetworkMessage.Start(key, listener))
 
     suspend fun get(): Network = if (fallback) {
         @TargetApi(23)
@@ -134,6 +148,10 @@ object DefaultNetworkListener {
 
     suspend fun stop(key: Any) = networkActor.send(NetworkMessage.Stop(key))
 
+    internal fun dispatch(action: () -> Unit) {
+        networkActor.trySend(NetworkMessage.Run(action))
+    }
+
     // NB: this runs in ConnectivityThread, and this behavior cannot be changed until API 26
     private object Callback : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runBlocking {
@@ -145,8 +163,13 @@ object DefaultNetworkListener {
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            // it's a good idea to refresh capabilities
-            runBlocking { networkActor.send(NetworkMessage.Update(network)) }
+            val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val captivePortal = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            runBlocking { networkActor.send(NetworkMessage.Capabilities(network, validated, captivePortal)) }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = runBlocking {
+            networkActor.send(NetworkMessage.Link(network, linkProperties))
         }
 
         override fun onLost(network: Network) = runBlocking {
@@ -158,7 +181,7 @@ object DefaultNetworkListener {
         }
     }
 
-    private var fallback = false
+    @Volatile private var fallback = false
     private val request =
         NetworkRequest.Builder().apply {
             addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

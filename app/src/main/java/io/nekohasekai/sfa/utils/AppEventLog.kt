@@ -1,5 +1,6 @@
 package io.nekohasekai.sfa.utils
 
+import android.os.SystemClock
 import io.nekohasekai.sfa.Application
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,8 +22,7 @@ import java.util.Locale
  * ★ Информативность добавляем ИМЕННО так — дешёвыми событиями со стороны приложения. Поднимать
  * уровень ядра до info НЕЛЬЗЯ: там per-packet lookup, он душит туннель (см. CoreLog).
  *
- * Формат строки совпадает с ядром: «+0300 2026-07-27 11:15:30 …» — тогда слияние по времени
- * тривиально (сортировка по началу строки).
+ * Формат строки совпадает с ядром: «+0300 2026-07-27 11:15:30 …».
  */
 object AppEventLog {
 
@@ -38,10 +38,8 @@ object AppEventLog {
      */
     private const val MAX_BYTES = 2L * 1024 * 1024
 
-    // Длина префикса времени «+0300 2026-07-27 11:15:30» — по нему сортируем при слиянии.
-    private const val STAMP_LEN = 25
-
     private val stampFormat = SimpleDateFormat("Z yyyy-MM-dd HH:mm:ss", Locale.US)
+    private val repeats = RecoveryLogRepeats()
 
     private fun file(): File = File(Application.application.filesDir, FILE_NAME)
     private fun previousFile(): File = File(Application.application.filesDir, PREV_NAME)
@@ -57,13 +55,18 @@ object AppEventLog {
      * попадает в строку, чтобы в общем журнале было видно, откуда событие.
      */
     @Synchronized
-    fun log(category: String, message: String) {
+    fun log(category: String, message: String, repeatScope: Any? = null) {
         runCatching {
-            rotateIfNeeded()
-            val line = "${stampFormat.format(Date())} EVENT [$category] $message"
-            file().appendText("$line\n")
-            _stream.tryEmit(line)
+            repeats.record(category, message, System.currentTimeMillis(), SystemClock.elapsedRealtime(), repeatScope)
+                .forEach(::writeEvent)
         }
+    }
+
+    private fun writeEvent(event: RecoveryLogRepeats.Event) {
+        rotateIfNeeded()
+        val line = "${stampFormat.format(Date(event.wallMs))} EVENT [${event.category}] ${event.message}"
+        file().appendText("$line\n")
+        _stream.tryEmit(line)
     }
 
     /**
@@ -94,7 +97,8 @@ object AppEventLog {
         }
     }
 
-    fun clear() {
+    @Synchronized fun clear() {
+        repeats.flush()
         runCatching { file().delete() }
         runCatching { previousFile().delete() }
     }
@@ -109,34 +113,14 @@ object AppEventLog {
         runCatching { if (file().exists()) append(file().readText()) }
     }
 
-    /**
-     * Слить журнал ядра и журнал событий в одну хронологию. Обе стороны пишут строки, начинающиеся
-     * с одинакового штампа времени, поэтому сортируем по первым [STAMP_LEN] символам. Строки-
-     * продолжения (не начинаются со штампа, напр. многострочная ошибка ядра) приклеиваем к
-     * предыдущей записи, чтобы не оторвались при сортировке.
-     */
-    fun merged(): String {
-        val core = runCatching {
-            (if (CoreLog.previousFile().exists()) CoreLog.previousFile().readText() else "") +
-                (if (CoreLog.file().exists()) CoreLog.file().readText() else "")
-        }.getOrDefault("")
-        val events = readAll()
-
-        val records = mutableListOf<Pair<String, String>>() // (ключ сортировки, полный текст записи)
-        for (source in listOf(core, events)) {
-            for (line in source.lineSequence()) {
-                if (line.isEmpty()) continue
-                val hasStamp = line.startsWith("+") && line.length >= STAMP_LEN
-                if (hasStamp || records.isEmpty()) {
-                    records.add((if (hasStamp) line.substring(0, STAMP_LEN) else "") to line)
-                } else {
-                    // Продолжение предыдущей записи.
-                    val last = records.removeAt(records.size - 1)
-                    records.add(last.first to (last.second + "\n" + line))
-                }
-            }
+    /** Read each rotation separately so continuation lines never cross source boundaries. */
+    fun prepareExport(): String {
+        fun read(source: File) = runCatching { source.takeIf(File::exists)?.readText() }.getOrNull()
+        val core = listOfNotNull(read(CoreLog.previousFile()), read(CoreLog.file()))
+        val events = synchronized(this) {
+            repeats.flush()?.let { summary -> runCatching { writeEvent(summary) } }
+            listOfNotNull(read(previousFile()), read(file()))
         }
-        // Стабильная сортировка по времени: записи с одинаковым штампом сохраняют исходный порядок.
-        return records.sortedBy { it.first }.joinToString("\n") { it.second }
+        return RecoveryLogExport.build(core + events)
     }
 }

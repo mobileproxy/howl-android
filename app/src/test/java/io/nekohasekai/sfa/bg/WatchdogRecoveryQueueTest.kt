@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WatchdogRecoveryQueueTest {
+    @Test fun failedShadowTlsCandidateDoesNotHideHealthyFallback() = runTest {
+        val applied = mutableListOf<String>()
+        val outcome = searchWatchdogReserves(listOf("shadowtls", "reserve"), emptySet(), current = { true },
+            measure = { group, _ -> group.mapIndexed { index, tag -> ReserveMeasurement(tag, 20 + index, true) } },
+            apply = { candidate ->
+                applied += candidate.tag
+                val selected = if (candidate.tag == "shadowtls") WatchdogProbeResult.NoResponse else WatchdogProbeResult.Reachable
+                combineRouteProbes(selected, WatchdogProbeResult.Reachable)
+            })
+        assertEquals(listOf("shadowtls", "reserve"), applied)
+        assertEquals(ReserveSearchOutcome.Recovered, outcome)
+    }
+
     @Test fun recoveredMobileBackupStaysRequestedUntilWeLeaveItOrStopVpn() {
         assertTrue(WatchdogNetworkHold.retainCellularBackup(true, false, false))
         assertFalse(WatchdogNetworkHold.retainCellularBackup(true, false, true))

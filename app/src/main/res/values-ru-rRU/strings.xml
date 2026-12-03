@@ -851,7 +851,7 @@
     <string name="health_requests_failed">Новые запросы не прошли</string>
     <string name="health_requests_failed_hint">Выбранный сервер не ответил на контрольные запросы. Точная причина неизвестна.</string>
     <string name="health_partial">Связь работает частично</string>
-    <string name="health_partial_hint">Есть прежний трафик, но новые контрольные запросы не прошли.</string>
+    <string name="health_partial_hint">Часть запросов может проходить. Связь через текущий маршрут подтверждена частично.</string>
     <string name="health_check_unavailable">Проверка недоступна</string>
     <string name="health_check_unavailable_hint">Проверку не удалось завершить. Это не доказывает отказ сервера.</string>
     <string name="health_profile_problem">Проверьте профиль</string>

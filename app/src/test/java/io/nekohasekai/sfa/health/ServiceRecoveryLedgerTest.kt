@@ -20,6 +20,17 @@ class ServiceRecoveryLedgerTest {
             ServiceSessionMarkerCodec.decode(encoded))
     }
 
+    @Test fun privateMarkerReadsOldAndTimedFormats() {
+        val old = "1|$id|42|how.vpn.howl|1000000|100000|ACTIVE|USER"
+        val timed = "2|$id|42|how.vpn.howl|1000000|100000|ACTIVE|USER|105000|106000"
+        assertEquals(marker, ServiceSessionMarkerCodec.decode(old))
+        val parsed = ServiceSessionMarkerCodec.decode(timed)
+        assertNotNull(parsed)
+        assertEquals(timed, ServiceSessionMarkerCodec.encode(parsed!!))
+        assertNull(ServiceSessionMarkerCodec.decode(timed.replace("105000", "99999")))
+        assertFalse(parsed.toString().contains("how.vpn.howl"))
+    }
+
     @Test fun generatedSessionIdsAreDifferentCanonicalUuids() {
         val first = ServiceSessionMarker.create(42, "how.vpn.howl", 1_000_000, 100_000)
         val second = ServiceSessionMarker.create(42, "how.vpn.howl", 1_000_000, 100_000)
@@ -124,6 +135,62 @@ class ServiceRecoveryLedgerTest {
     @Test fun lookupNeverSearchesPastBoundedRecentRecords() {
         val records = List(32) { exit.copy(pid = 999) } + exit
         assertEquals(ExitAssessmentKind.UNKNOWN, assess(records = records).kind)
+    }
+
+    @Test fun matchedExitReportsBoundedStatusAndRelativeEventTimes() {
+        val timed = marker.copy(lastNetworkChangeElapsedMs = 105_000, lastDozeChangeElapsedMs = 106_000)
+        val signal = exit.copy(reason = ExitReason.SIGNALED, status = 9)
+        val assessment = assess(previous = timed, records = listOf(signal))
+        assertEquals(9, assessment.exitStatus)
+        assertEquals(10_000L, assessment.previousSessionAgeMs)
+        assertEquals(5_000L, assessment.sinceNetworkChangeMs)
+        assertEquals(4_000L, assessment.sinceDozeChangeMs)
+        assertNull(assess(previous = timed.copy(lastDozeChangeElapsedMs = 110_001),
+            records = listOf(signal)).sinceDozeChangeMs)
+        assertNull(assess(records = listOf(signal.copy(reason = ExitReason.OTHER))).exitStatus)
+        assertNull(assess(records = listOf(signal.copy(status = 200))).exitStatus)
+        assertEquals(0, assess(records = listOf(signal.copy(reason = ExitReason.EXIT_SELF, status = 0))).exitStatus)
+        assertEquals(ExitAssessmentKind.UNKNOWN, assess(records = listOf(signal, signal.copy(status = 15))).kind)
+    }
+
+    @Test fun stickyAndGuardSeparateCoreServiceAndFirstVerifiedVpn() {
+        for (startKind in listOf(SessionStartKind.GUARD_RESTART, SessionStartKind.STICKY)) {
+            val ledger = ServiceRecoveryLedger(id, startKind)
+            val service = ledger.beginServiceRestoration(100)!!
+            val beforeReady = ledger.beginNetworkRestoration(110)!!
+            assertTrue(ledger.coreReady(130))
+            assertFalse(ledger.coreReady(135))
+            assertEquals(ServiceStartupMilestones(coreReadyMs = 30), ledger.snapshot().startup)
+            assertTrue(ledger.serviceRunning(service, 140))
+            assertTrue(ledger.networkConnected(beforeReady, 139, 150, verifiedVpn = true))
+            val control = ledger.beginNetworkRestoration(160)!!
+            assertTrue(ledger.networkConnected(control, 165, 170, verifiedVpn = false))
+            assertEquals(ServiceStartupMilestones(coreReadyMs = 30, serviceReadyMs = 40), ledger.snapshot().startup)
+            val vpn = ledger.beginNetworkRestoration(180)!!
+            assertTrue(ledger.networkConnected(vpn, 185, 190, verifiedVpn = true))
+            val later = ledger.beginNetworkRestoration(200)!!
+            assertTrue(ledger.networkConnected(later, 205, 210, verifiedVpn = true))
+            assertEquals(startKind, ledger.snapshot().startKind)
+            assertEquals(ServiceStartupMilestones(30, 40, 90), ledger.snapshot().startup)
+        }
+    }
+
+    @Test fun changedNetworkRejectsOldProbeAndManualStopRejectsNewProof() {
+        val ledger = ServiceRecoveryLedger(id)
+        val previous = ledger.beginNetworkRestoration(100)!!
+        val wifi = ledger.newNetworkPath(200)!!
+        assertNotEquals(previous, wifi)
+        assertFalse(ledger.networkConnected(previous, 150, 210))
+        assertFalse(ledger.networkConnected(wifi, 199, 215))
+        assertTrue(ledger.snapshot().network.pending)
+        assertTrue(ledger.networkConnected(wifi, 205, 220))
+        assertEquals(RestorationMetrics(attempts = 2, successes = 1, cancelled = 1,
+            lastDurationMs = 20, totalDurationMs = 20), ledger.snapshot().network)
+        val mobile = ledger.newNetworkPath(230)!!
+        assertTrue(ledger.stop(PlannedStop.USER, 240))
+        assertFalse(ledger.networkConnected(mobile, 235, 250, verifiedVpn = true))
+        assertNull(ledger.newNetworkPath(260))
+        assertEquals(2L, ledger.snapshot().network.cancelled)
     }
 
     @Test fun coreRunningCompletesOnlyServiceRestoration() {

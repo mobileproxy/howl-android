@@ -92,15 +92,50 @@ class WatchdogRecoveryPolicyTest {
         backoff.exhausted(100)
         assertFalse(backoff.due(30_099))
         assertTrue(backoff.due(30_100))
-        for ((time, wait) in listOf(40_000L to 60_000L, 110_000L to 120_000L, 240_000L to 120_000L)) {
-            backoff.started()
-            assertFalse(backoff.pending())
-            exhaust(time)
-            assertFalse(backoff.due(time + wait - 1))
-            assertTrue(backoff.due(time + wait))
-        }
+        backoff.started()
+        assertFalse(backoff.pending())
+        exhaust(40_000)
+        assertFalse(backoff.due(99_999))
+        assertTrue(backoff.due(100_000))
+        backoff.started()
+        exhaust(110_000)
+        assertFalse(backoff.pending())
         backoff.reset()
         exhaust(400_000)
         assertTrue(backoff.due(430_000))
+    }
+
+    @Test fun fiveHourMobileOutageStopsAfterTwoReloads() {
+        val backoff = WatchdogRestartBackoff()
+        var reloads = 0
+        val logCycleMs = 371_000L
+        for (cycle in 0 until 50) {
+            val now = cycle * logCycleMs
+            repeat(3) { backoff.exhausted(now) }
+            if (backoff.due(now + 120_000)) {
+                backoff.started()
+                reloads++
+            }
+        }
+        assertEquals(2, reloads)
+        assertFalse(backoff.pending())
+    }
+
+    @Test fun networkChangeCancelsPendingReloadButKeepsTheSpentAttempt() {
+        val backoff = WatchdogRestartBackoff()
+        repeat(3) { backoff.exhausted(0) }
+        assertTrue(backoff.due(30_000))
+        backoff.started()
+        repeat(3) { backoff.exhausted(40_000) }
+        backoff.networkChanged()
+        assertFalse(backoff.pending())
+        assertFalse(backoff.due(100_000))
+        repeat(3) { backoff.exhausted(110_000) }
+        assertFalse(backoff.due(169_999))
+        assertTrue(backoff.due(170_000))
+        backoff.started()
+        backoff.exhausted(180_000)
+        assertFalse(backoff.maySearch(299_999))
+        assertTrue(backoff.maySearch(300_000))
     }
 }

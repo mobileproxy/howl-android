@@ -315,7 +315,7 @@ fun LogScreen(
                         Row {
                             IconButton(
                                 onClick = {
-                                    val selectedText = resolvedViewModel.getSelectedLogsText()
+                                    val selectedText = resolvedViewModel.getSelectedLogsForExport()
                                     if (selectedText.isNotEmpty()) {
                                         val clipLabel = resolvedTitle
                                         val clip = ClipData.newPlainText(clipLabel, selectedText)
@@ -557,7 +557,7 @@ fun LogScreen(
                         uri?.let {
                             try {
                                 context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                                    val logsText = resolvedViewModel.getAllLogsText()
+                                    val logsText = resolvedViewModel.getVisibleLogsForExport()
                                     outputStream.write(logsText.toByteArray())
                                     outputStream.flush()
                                     Toast.makeText(
@@ -693,7 +693,7 @@ fun LogScreen(
                             Text(text = stringResource(R.string.save_to_clipboard))
                         },
                         onClick = {
-                            val logsText = resolvedViewModel.getAllLogsText()
+                            val logsText = resolvedViewModel.getVisibleLogsForExport()
                             if (logsText.isNotEmpty()) {
                                 val clip =
                                     ClipData.newPlainText(resolvedTitle, logsText)
@@ -754,7 +754,7 @@ fun LogScreen(
                             Text(text = stringResource(R.string.menu_share))
                         },
                         onClick = {
-                            val logsText = resolvedViewModel.getAllLogsText()
+                            val logsText = resolvedViewModel.getVisibleLogsForExport()
                             if (logsText.isNotEmpty()) {
                                 try {
                                     val logsDir =

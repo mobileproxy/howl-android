@@ -124,7 +124,6 @@ object ConnectivityWatchdog {
     private const val PROBE_IP = "1.1.1.1"
     private const val PROBE_PORT = 443
 
-    private const val SETTLE_AFTER_NETWORK_MS = 5_000L
 
     /**
      * Через сколько после смены сети, запуска или перезапуска ядра заново мерить все узлы.
@@ -345,7 +344,7 @@ object ConnectivityWatchdog {
             checkOnce(it, newScope)
         }
         newScope.launch { watchUserPresence() }
-        DefaultNetworkMonitor.onNetworkChanged = { onNetworkChanged() }
+        DefaultNetworkMonitor.onNetworkChanged = ::onNetworkChanged
         startTrafficMonitor(newScope)
         startGroupsMonitor(newScope)
         // ★ Будильник — то, что заставляет сторожа работать при спящем экране. Фоновый цикл выше
@@ -567,30 +566,34 @@ object ConnectivityWatchdog {
      * Смена Wi-Fi ↔ мобильной — самый частый момент, когда соединения умирают незаметно.
      * Ждём, пока сеть устаканится, и проверяем связь сразу, не дожидаясь минутного цикла.
      */
-    private fun onNetworkChanged() {
+    private fun onNetworkChanged(effectivePathChanged: Boolean) {
         val currentScope = scope ?: return
-        // Сеть сменилась — маршруты к узлам стали другими, прошлые «плохие узлы» больше не
-        // приговор. Чистим штрафной ящик, чтобы карусель могла снова пробовать любой узел.
-        observationGeneration.incrementAndGet()
-        activeCheck.get()?.cancel()
-        restartBackoff.reset()
-        HealthRuntime.stop()
-        AndroidLifecycleDiagnostics.invalidate()
-        preferredReturn.reset()
-        recoveryState = null
+        if (effectivePathChanged) {
+            observationGeneration.incrementAndGet()
+            activeCheck.get()?.cancel()
+            restartBackoff.networkChanged()
+            HealthRuntime.stop()
+            AndroidLifecycleDiagnostics.invalidate()
+            AndroidLifecycleDiagnostics.physicalNetworkChanged()
+            preferredReturn.reset()
+            recoveryState = null
+        } else if (networkJob?.isActive == true) {
+            return
+        }
         networkJob?.cancel()
         networkJob = currentScope.launch {
-            delay(SETTLE_AFTER_NETWORK_MS)
-            // Сеть сменилась в первые секунды после запуска сторожа — первую проверку всё равно
-            // не раньше WatchdogRules.MIN_FIRST_CHECK_MS: туннель ещё поднимается.
-            val wait = WatchdogRules.firstCheckWaitMs(now() - watchdogStartedAt)
-            if (wait > 0) delay(wait)
-            appendLog(str(R.string.watchdog_log_network_changed))
-            checkGate?.request("смена сети")
+            val changedAt = now()
+            delay(WatchdogRules.networkCheckWaitMs(changedAt - watchdogStartedAt, suspendedUntil - changedAt))
+            if (effectivePathChanged) {
+                appendLog(str(R.string.watchdog_log_network_changed))
+                checkGate?.request("смена сети")
+            } else {
+                checkGate?.request("резервная сеть")
+            }
         }
         // Ядро перемерило узлы в момент смены — рано для OpenConnect и Hysteria2. Сети, что
         // сменяются чаще раза в полминуту, перенос отложит замер до последней из них.
-        scheduleRemeasure()
+        if (effectivePathChanged) scheduleRemeasure()
     }
 
     private fun scheduleRemeasure() {
@@ -709,6 +712,10 @@ object ConnectivityWatchdog {
 
     private suspend fun checkBody(trigger: String, observation: WatchdogObservation, ticket: SoftSwitch.Ticket) {
         val recovery = recoveryFor(observation, ticket) ?: return
+        if (DefaultNetworkMonitor.isWaitingForLink) {
+            publishHealth(observation, ticket, HealthEvidence(selected = ProbeFinding.Unavailable))
+            return
+        }
         // Нет сети вообще (самолётный режим, нет сигнала) — не наша беда, чинить нечего.
         if (DefaultNetworkMonitor.currentNetwork == null) {
             consecutiveFailures = 0
@@ -725,7 +732,10 @@ object ConnectivityWatchdog {
                 publishHealth(observation, ticket, HealthEvidence(captiveHint = true))
                 return
             }
-            restartBackoff.scheduleIfIdle(now())
+            if (!restartBackoff.scheduleIfIdle(now())) {
+                publishHealth(observation, ticket, HealthEvidence(selected = ProbeFinding.Unavailable))
+                return
+            }
             markRecovering(observation, ticket)
             consecutiveFailures = FAILURES_BEFORE_HEAL
             if (restartBackoff.due(now()) &&
@@ -763,8 +773,9 @@ object ConnectivityWatchdog {
         if (!observationCurrent(observation, ticket)) return
         val tunnelResult = findings.tunnel
         val domainResult = findings.system.outcome
+        val vpnHttpRequired = BoxService.activeInstance?.usesVpn == true
         val selectedResult = routeResult(findings.selected, findings.system)
-        val selectedPathFailed = vpnTarget && selectedResult == WatchdogProbeResult.NoResponse
+        val selectedPathFailed = vpnTarget && findings.selected == WatchdogProbeResult.NoResponse
         var physicalResult = findings.physical
         if (selectedPathFailed && state != UnderlyingNetwork.CAPTIVE_PORTAL && physicalResult == null)
             physicalResult = probeRunner.run(PROBE_TIMEOUT_MS.toLong()) { underlyingReachable(it) }
@@ -776,25 +787,39 @@ object ConnectivityWatchdog {
             null -> ProbeFinding.NotChecked
         }
         val trafficAlive = lastTrafficAt > 0 && now() - lastTrafficAt in 0 until TRAFFIC_ALIVE_WINDOW_MS
+        val probeEvidence = "selectedProbe=${findings.selected} routeHttps=$domainResult " +
+            "physicalProbe=${physicalResult ?: "NotChecked"} tlsProbe=$tunnelResult " +
+            "systemDns=${findings.system.dns} systemHttp=${findings.system.http}"
         publishHealth(observation, ticket, HealthEvidence(captiveHint = state == UnderlyingNetwork.CAPTIVE_PORTAL,
-            selected = selectedResult.finding(), physical = physicalResult.finding(), systemDns = findings.system.dns,
-            systemHttp = findings.system.http, tls = tunnelResult.finding(), oldTraffic = trafficAlive, vpnTarget = vpnTarget))
+            selected = findings.selected.finding(), physical = physicalResult.finding(), systemDns = findings.system.dns,
+            systemHttp = findings.system.http, tls = tunnelResult.finding(), oldTraffic = trafficAlive,
+            vpnTarget = vpnTarget, vpnHttpRequired = vpnHttpRequired))
         if (monitorPreferred && preference != null && selectedResult == WatchdogProbeResult.Reachable) {
             maybeReturnPreferred(observation, ticket, preference, preferredLeaf!!, findings.preferred, physicalResult)
             if (!observationCurrent(observation, ticket)) return
         } else preferredReturn.reset()
-        if (!vpnTarget || selectedResult == WatchdogProbeResult.Unavailable) {
+        if (!vpnTarget || findings.selected == WatchdogProbeResult.Unavailable) {
             probeUnavailable("selected-unavailable", observation)
             return
         }
+        val domainOk = domainResult == WatchdogProbeResult.Reachable
+        if (vpnHttpRequired && ((!selectedPathFailed && !domainOk) ||
+                (selectedPathFailed && domainOk && physicalResult != WatchdogProbeResult.Reachable))) {
+            // The checks disagree. Keep the current route and require a fresh failure streak.
+            consecutiveFailures = 0
+            recovery.recovering = false
+            probeUnavailable("partial $probeEvidence", observation)
+            return
+        }
+        val allowCoreRestart = !vpnHttpRequired || domainResult == WatchdogProbeResult.NoResponse
         if (openConnect && findings.selected == WatchdogProbeResult.NoResponse && state == UnderlyingNetwork.OK) {
-            if (recoverEarly(observation, ticket, protocol, findings.selected, physicalResult ?: WatchdogProbeResult.Unavailable, false)) return
+            if (recoverEarly(observation, ticket, protocol, findings.selected, physicalResult ?: WatchdogProbeResult.Unavailable,
+                    restrictedNetwork = false, allowCoreRestart = allowCoreRestart)) return
         }
         if (selectedPathFailed && physicalResult == WatchdogProbeResult.Unavailable) {
             probeUnavailable("physical-unavailable", observation)
             return
         }
-        val domainOk = domainResult == WatchdogProbeResult.Reachable
 
         // Fresh response through the selected exit is distinct from bypass DNS and old flows.
         // Old traffic may continue while NEW requests fail; do not let it hide that failure.
@@ -818,9 +843,8 @@ object ConnectivityWatchdog {
             val now = now()
             if (now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
                 lastHeartbeatAt = now
-                // Помечаем, ПОЧЕМУ сбоя не объявили, хотя полная проба не прошла: по живому
-                // трафику или потому что не готов резолвер телефона. При разборе журнала это
-                // разные диагнозы, и без пометки они неотличимы.
+                // В режиме локального прокси ответ выхода подтверждает его доступность,
+                // а отдельная системная проверка может остаться неподтверждённой.
                 val why = if (domainOk) "" else " · system_check=unconfirmed selected_exit=responding"
                 appendLog("selected_exit=responding · ${context(trigger)}$why")
                 // ★ Замеры пишем ВМЕСТЕ С ПУЛЬСОМ, а не только при переключении. Иначе видно
@@ -838,14 +862,11 @@ object ConnectivityWatchdog {
             recovery.recovering = false
             recovery.visitedReserves.clear()
             restartBackoff.reset()
+            DefaultNetworkMonitor.releaseCellularBackupAfterConfirmation(observation.identity.network as? android.net.Network) {
+                observationCurrent(observation, ticket)
+            }
             if (consecutiveFailures > 0 || healAttempts > 0) {
                 appendLog(str(R.string.health_available))
-                // Success through the new path does not prove the old Wi-Fi recovered.
-                // Keep its penalty until expiry; retain cellular if it still carries VPN.
-                DefaultNetworkMonitor.releaseCellularBackup()
-                // Возвращаемся к обычному выбору сети: если во время сбоя ушли на мобильную,
-                // а Wi-Fi ожил — надо вернуться на него, иначе будем зря жечь мобильный трафик.
-                if (healAttempts > 0) DefaultNetworkMonitor.reevaluate()
             }
             consecutiveFailures = 0
             healAttempts = 0
@@ -856,14 +877,10 @@ object ConnectivityWatchdog {
         // Обстановка в начале каждого сбоя — отдельной строкой, чтобы не переписывать
         // локализованные сообщения ниже: сразу видно узел, сеть и чем вызвана проверка.
         if (consecutiveFailures == 1) {
-            appendLog("сбой · ${context(trigger)}")
+            appendLog("сбой · ${context(trigger)} · $probeEvidence")
         }
-        // Сюда попадаем, только когда НЕ сработало ни одно доказательство жизни. Раз случай
-        // «имя не разрешилось, а туннель отвечает» теперь уходит выше как исправный, вариантов
-        // тут ровно два: не отвечает вообще ничего — или рукопожатие проходит, а настоящий
-        // запрос сквозь туннель не доходит.
-        val what =
-            str(R.string.soft_switch_no_response)
+        // Выбранный выход не ответил. Тип следующего действия зависит от физической пробы.
+        val what = str(R.string.soft_switch_no_response)
 
         // ★ Выясняем, ЧЬЯ это беда. Перезапуск лечит только зависший туннель; если у самого
         // телефона нет рабочего интернета, перезапуск бесполезен и вреден — он рвёт и те
@@ -894,7 +911,7 @@ object ConnectivityWatchdog {
             if (!DefaultNetworkMonitor.hasAlternativeNetwork()) {
                 // Альтернативы нет — это честное «интернета нет», а не наша беда. Счётчик НЕ
                 // сбрасываем: проверки останутся частыми и подхватят сеть, как только она будет.
-                appendLog(str(R.string.health_no_internet_hint))
+                AppEventLog.log("сторож", str(R.string.health_no_internet_hint), repeatScope = observation.identity)
                 return
             }
         }
@@ -921,7 +938,7 @@ object ConnectivityWatchdog {
             if (observationCurrent(observation, ticket)) switchPhoneNetwork(what) { observationCurrent(observation, ticket) }
         } else {
             appendLog(str(R.string.watchdog_log_switch_server, what))
-            recoverServers(observation, ticket)
+            recoverServers(observation, ticket, allowCoreRestart)
         }
         if (sameSession(observation, ticket) && recovery.recovering) {
             healAttempts++
@@ -982,7 +999,8 @@ object ConnectivityWatchdog {
 
     /** Two fresh failures through the selected endpoint cannot be masked by old-flow traffic. */
     private suspend fun recoverEarly(observation: WatchdogObservation, ticket: SoftSwitch.Ticket,
-        protocol: String?, selected: WatchdogProbeResult, physical: WatchdogProbeResult, restrictedNetwork: Boolean): Boolean {
+        protocol: String?, selected: WatchdogProbeResult, physical: WatchdogProbeResult, restrictedNetwork: Boolean,
+        allowCoreRestart: Boolean): Boolean {
         if (!WatchdogRecoveryPolicy.canProbeReserveEarly(protocol, selected, physical, restrictedNetwork,
                 now() - watchdogStartedAt, observationCurrent(observation, ticket))) return false
         val recovery = recoveryFor(observation, ticket) ?: return false
@@ -990,7 +1008,7 @@ object ConnectivityWatchdog {
         recovery.lastHealAt = now()
         recovery.recovering = true
         appendLog(str(R.string.watchdog_log_switch_server, str(R.string.soft_switch_no_response)))
-        recoverServers(observation, ticket)
+        recoverServers(observation, ticket, allowCoreRestart)
         if (sameSession(observation, ticket) && recovery.recovering) {
             healAttempts++
             consecutiveFailures = 0
@@ -1005,24 +1023,27 @@ object ConnectivityWatchdog {
 
     /** Ступень «уйти на другую сеть телефона» — вынесена, т.к. зовётся из двух веток лестницы. */
     private suspend fun switchPhoneNetwork(what: String, current: () -> Boolean) {
-        val previous = DefaultNetworkMonitor.currentNetwork
+        val previous = DefaultNetworkMonitor.currentPath
         DefaultNetworkMonitor.requestCellularBackup()
-        val alternative = DefaultNetworkMonitor.recoveryAlternative() ?: run {
+        val alternatives = DefaultNetworkMonitor.recoveryAlternatives()
+        if (alternatives.isEmpty()) {
             appendLog("networkRecovery=WAIT_COOLDOWN_OR_PATH")
             return
         }
-        val result = probeRunner.run(PROBE_TIMEOUT_MS.toLong()) { underlyingReachable(it, alternative) }
-        if (!current() || result != WatchdogProbeResult.Reachable) {
-            appendLog("networkRecovery=NOT_COMMITTED probe=$result")
+        val alternative = probePhysicalAlternatives(alternatives, current) { candidate ->
+            probeRunner.run(PROBE_TIMEOUT_MS.toLong()) { underlyingReachable(it, candidate.network) }
+        }
+        if (!current()) return
+        if (alternative == null) {
+            appendLog("networkRecovery=NO_CONFIRMED_ALTERNATE count=${alternatives.size}")
             return
         }
-        if (!DefaultNetworkMonitor.commitRecoveryNetwork(previous, alternative)) return
+        if (!DefaultNetworkMonitor.commitRecoveryNetwork(previous, alternative, current)) return
         val via = DefaultNetworkMonitor.reportedInterface
         appendLog(
             if (via != null) str(R.string.watchdog_log_switch_network_via, what, via)
             else str(R.string.watchdog_log_switch_network, what),
         )
-        if (DefaultNetworkMonitor.currentNetwork != previous) onNetworkChanged() else scheduleRemeasure()
     }
 
     private fun routeResult(selected: WatchdogProbeResult, http: SystemHttpFinding): WatchdogProbeResult =
@@ -1062,9 +1083,12 @@ object ConnectivityWatchdog {
             expected.selector, expected.node, expected.network, ticket.revision))
         activeHealth = confirmation to health
         if (verified == WatchdogProbeResult.Reachable) {
-            publishHealth(confirmation, ticket, HealthEvidence(selected = ProbeFinding.Responded, systemDns = http.dns, systemHttp = http.http))
+            publishHealth(confirmation, ticket, HealthEvidence(selected = ProbeFinding.Responded, systemDns = http.dns,
+                systemHttp = http.http, vpnHttpRequired = BoxService.activeInstance?.usesVpn == true))
             restartBackoff.reset()
-            DefaultNetworkMonitor.releaseCellularBackup()
+            DefaultNetworkMonitor.releaseCellularBackupAfterConfirmation(expected.network as? android.net.Network) {
+                observationCurrent(confirmation, ticket)
+            }
             recoveryFor(confirmation, ticket)?.let {
                 it.recovering = false
                 it.visitedReserves.clear()
@@ -1077,7 +1101,8 @@ object ConnectivityWatchdog {
             HealthRuntime.monitor.setTemporaryFallback(preference != null && preference.target != target)
             markRecovering(confirmation, ticket)
         }
-        appendLog("routeConfirmation=$verified rollback=$rollback elapsedMs=${now() - observation.startedAt}")
+        appendLog("routeConfirmation=$verified rollback=$rollback elapsedMs=${now() - observation.startedAt} " +
+            "selectedProbe=$native routeHttps=${http.outcome} systemDns=${http.dns} systemHttp=${http.http}")
         return verified
     }
 
@@ -1088,12 +1113,13 @@ object ConnectivityWatchdog {
         }
     }
 
-    private suspend fun recoverServers(observation: WatchdogObservation, ticket: SoftSwitch.Ticket) {
+    private suspend fun recoverServers(observation: WatchdogObservation, ticket: SoftSwitch.Ticket, allowCoreRestart: Boolean) {
         val recovery = recoveryFor(observation, ticket) ?: return
-        if (restartBackoff.pending()) {
+        if (allowCoreRestart && restartBackoff.pending()) {
             if (restartBackoff.due(now())) restartCore(observation, ticket)
             return
         }
+        if (!restartBackoff.maySearch(now())) return
         val probe = LibboxProbeTransport.createLocal(ProbePriority.Recovery, ProbeTransport.HEALTH_URLS)
         val id = observation.identity
         val selector = id.selector ?: return
@@ -1115,7 +1141,9 @@ object ConnectivityWatchdog {
             current = ::currentRoute,
             measure = { group, preferred ->
                 probeReserveBatch(group, 9400, preferred = preferred) { probe.measure(it, 2) }.also { results ->
-                    appendLog("reserveBatch scheduled=${group.size} completed=${results.count { it.completed }} alive=${results.count { it.delay != null }}")
+                    AppEventLog.log("сторож",
+                        "reserveBatch scheduled=${group.size} completed=${results.count { it.completed }} alive=${results.count { it.delay != null }}",
+                        repeatScope = observation.identity)
                 }
             },
             apply = { candidate ->
@@ -1128,7 +1156,7 @@ object ConnectivityWatchdog {
             consumed = { recovery.visitedReserves.add(it) })
         if (currentRoute() && search in setOf(ReserveSearchOutcome.Deadline, ReserveSearchOutcome.Exhausted)) {
             if (search == ReserveSearchOutcome.Exhausted) recovery.visitedReserves.clear()
-            restartBackoff.exhausted(now())
+            if (allowCoreRestart) restartBackoff.exhausted(now())
             appendLog("reserveSearch=$search restartPending=${restartBackoff.pending()}")
         }
     }

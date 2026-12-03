@@ -777,7 +777,7 @@
     <string name="health_requests_failed">Neue Anfragen fehlgeschlagen</string>
     <string name="health_requests_failed_hint">Der gewählte Server beantwortete die Kontrollanfragen nicht. Die genaue Ursache ist unbekannt.</string>
     <string name="health_partial">Verbindung teilweise verfügbar</string>
-    <string name="health_partial_hint">Bestehender Datenverkehr wurde erkannt, neue Kontrollanfragen scheiterten jedoch.</string>
+    <string name="health_partial_hint">Einige Anfragen können funktionieren. Die aktuelle Route wurde nur teilweise überprüft.</string>
     <string name="health_check_unavailable">Prüfung nicht verfügbar</string>
     <string name="health_check_unavailable_hint">Die Prüfung konnte nicht abgeschlossen werden. Das belegt keinen Serverausfall.</string>
     <string name="health_profile_problem">Profil prüfen</string>

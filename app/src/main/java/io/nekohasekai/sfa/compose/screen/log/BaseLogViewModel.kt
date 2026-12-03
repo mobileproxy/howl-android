@@ -3,6 +3,7 @@ package io.nekohasekai.sfa.compose.screen.log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.nekohasekai.sfa.compose.util.AnsiColorUtils
+import io.nekohasekai.sfa.utils.RecoveryLogExport
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -111,17 +112,18 @@ abstract class BaseLogViewModel :
         }
     }
 
-    override fun getSelectedLogsText(): String {
+    override fun getSelectedLogsForExport(): String {
         val state = _uiState.value
-        return state.selectedLogIndices
-            .sorted()
-            .mapNotNull { index ->
-                state.logs.getOrNull(index)?.entry?.message?.let { AnsiColorUtils.stripAnsi(it) }
-            }
-            .joinToString("\n")
+        val chosen = state.selectedLogIndices.sorted().mapNotNull(state.logs::getOrNull)
+        return export(chosen)
     }
 
-    override fun getAllLogsText(): String = _uiState.value.logs.joinToString("\n") { AnsiColorUtils.stripAnsi(it.entry.message) }
+    override fun getVisibleLogsForExport(): String = export(_uiState.value.logs)
+
+    private fun export(logs: List<ProcessedLogEntry>): String = RecoveryLogExport.buildViewer(logs.map { log ->
+        val (level, message) = log.entry
+        level.label.uppercase() to AnsiColorUtils.stripAnsi(message)
+    })
 
     protected fun updateDisplayedLogs() {
         val currentState = _uiState.value

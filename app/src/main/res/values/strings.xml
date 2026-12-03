@@ -885,7 +885,7 @@
     <string name="health_requests_failed">New requests failed</string>
     <string name="health_requests_failed_hint">The selected server did not answer the control requests. The exact cause is unknown.</string>
     <string name="health_partial">Connection partly working</string>
-    <string name="health_partial_hint">Existing traffic was seen, but new control requests failed.</string>
+    <string name="health_partial_hint">Some requests may work. The current route is only partially verified.</string>
     <string name="health_check_unavailable">Check unavailable</string>
     <string name="health_check_unavailable_hint">The check could not finish. This does not establish a server failure.</string>
     <string name="health_profile_problem">Profile needs attention</string>

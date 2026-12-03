@@ -8,6 +8,37 @@ class ConnectionHealthTest {
     private val success = HealthEvidence(selected = ProbeFinding.Responded)
     private fun assessment(evidence: HealthEvidence) = ConnectionHealth.classify(evidence)
 
+    @Test fun failedControlSitesArePartialWhenTheSelectedExitStillResponds() {
+        val result = assessment(success.copy(systemDns = DnsFinding.Resolved,
+            systemHttp = HttpFinding.UnexpectedStatus, tls = ProbeFinding.Responded, vpnHttpRequired = true))
+        assertEquals(HealthState.Partial, result.state)
+        assertEquals(HealthCause.HttpsRequestFailed, result.cause)
+    }
+
+    @Test fun dnsFailureWithWorkingIpPathIsKeptSeparateFromExitFailure() {
+        val result = assessment(success.copy(systemDns = DnsFinding.Failed, tls = ProbeFinding.Responded, vpnHttpRequired = true))
+        assertEquals(HealthState.Partial, result.state)
+        assertEquals(HealthCause.SystemNameResolution, result.cause)
+        assertEquals(HealthScope.SelectedExitResponse, result.scope)
+    }
+
+    @Test fun successfulControlRequestDoesNotHideFailureOfSelectedShadowTlsExit() {
+        val result = assessment(HealthEvidence(selected = ProbeFinding.Failed, physical = ProbeFinding.Responded,
+            systemHttp = HttpFinding.Expected, vpnHttpRequired = true))
+        assertEquals(HealthState.Partial, result.state)
+        assertEquals(HealthCause.SelectedRequestsFailed, result.cause)
+        assertEquals(HealthScope.None, result.scope)
+        assertTrue(result.httpStatusKnown)
+    }
+
+    @Test fun onlyCombinedSelectedAndVpnControlSuccessConfirmsFullCheck() {
+        val incomplete = success.copy(vpnHttpRequired = true)
+        assertEquals(HealthState.Partial, assessment(incomplete).state)
+        val confirmed = assessment(incomplete.copy(systemHttp = HttpFinding.Expected))
+        assertEquals(HealthState.Available, confirmed.state)
+        assertTrue(confirmed.httpStatusKnown)
+    }
+
     @Test fun successfulTlsAndFailedHttpsDoNotProveProfileDnsFailure() {
         val result = assessment(HealthEvidence(selected = ProbeFinding.Failed, physical = ProbeFinding.Responded,
             tls = ProbeFinding.Responded, systemHttp = HttpFinding.TransportFailure))

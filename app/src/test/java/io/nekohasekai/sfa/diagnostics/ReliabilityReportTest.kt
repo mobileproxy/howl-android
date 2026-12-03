@@ -35,4 +35,20 @@ class ReliabilityReportTest {
         assertTrue(json.optJSONObject("health")?.isNull("checkedAgeMs") == true)
         assertTrue(json.isNull("serviceRecovery"))
     }
+
+    @Test fun lifecycleHasSeparateNullableStartupAndExitMilestones() {
+        val report = report()
+        val service = report.json().getJSONObject("serviceRecovery")
+        val measured = report.copy(lifecycle = report.lifecycle!!.copy(startup = ServiceStartupMilestones(100, 120, 400)),
+            previousExit = ExitAssessment(ExitAssessmentKind.MATCHED, ExitReason.SIGNALED,
+                exitStatus = 9, previousSessionAgeMs = 10_000, sinceNetworkChangeMs = 5_000,
+                sinceDozeChangeMs = 4_000)).json().getJSONObject("serviceRecovery")
+        for ((field, value) in mapOf("coreReadyMs" to 100L, "serviceReadyMs" to 120L, "firstVerifiedVpnMs" to 400L,
+                "previousExitStatus" to 9L, "previousSessionAgeMs" to 10_000L,
+                "previousExitSinceNetworkChangeMs" to 5_000L, "previousExitSinceDozeChangeMs" to 4_000L)) {
+            assertTrue(field, service.has(field))
+            assertTrue(field, service.isNull(field))
+            assertEquals(field, value, measured.getLong(field))
+        }
+    }
 }

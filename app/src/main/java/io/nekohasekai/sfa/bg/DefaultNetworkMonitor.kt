@@ -1,12 +1,15 @@
 package io.nekohasekai.sfa.bg
 
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.SystemClock
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.sfa.Application
+import io.nekohasekai.sfa.utils.AppEventLog
 import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 
@@ -22,8 +25,13 @@ object DefaultNetworkMonitor {
      */
     private const val BAD_NETWORK_PENALTY_MS = 3 * 60_000L
 
-    var defaultNetwork: Network? = null
+    @Volatile
+    private var defaultPath = PhysicalNetworkSnapshot<Network, LinkProperties>()
+    val defaultNetwork: Network? get() = defaultPath.network
     private var listener: InterfaceUpdateListener? = null
+    private var monitoring = false
+    @Volatile private var lostDefaultNetwork: Network? = null
+    private var callbackGeneration = 0L
 
     /** Сети, через которые только что не пошёл трафик, и когда мы это заметили. */
     private val badNetworks = ConcurrentHashMap<Network, Long>()
@@ -32,6 +40,8 @@ object DefaultNetworkMonitor {
     /** Заявка на мобильную сеть — держим, только пока чиним. См. [requestCellularBackup]. */
     @Volatile
     private var cellularRequest: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var cellularPath = RequestedCellularPath<Network, LinkProperties>()
 
     /**
      * Дёргается при смене сети (Wi-Fi ↔ мобильная). Ядро при этом переключает только НОВЫЕ
@@ -40,26 +50,40 @@ object DefaultNetworkMonitor {
      * сразу, а не ждать очередной минутной проверки.
      */
     @Volatile
-    var onNetworkChanged: (() -> Unit)? = null
+    var onNetworkChanged: ((effectivePathChanged: Boolean) -> Unit)? = null
 
     suspend fun start() {
-        DefaultNetworkListener.start(this) {
-            val changed = defaultNetwork != it
-            defaultNetwork = it
-            checkDefaultInterfaceUpdate(it)
-            if (changed) runCatching { onNetworkChanged?.invoke() }
+        val generation = synchronized(this) {
+            monitoring = true
+            ++callbackGeneration
+            defaultPath = readSnapshot(Application.connectivity.activeNetwork)
+            checkDefaultInterfaceUpdate(defaultNetwork)
+            callbackGeneration
         }
-        defaultNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Application.connectivity.activeNetwork
-        } else {
-            DefaultNetworkListener.get()
+        DefaultNetworkListener.startSnapshots(this) { snapshot ->
+            synchronized(this) {
+                if (!monitoring || generation != callbackGeneration) return@startSnapshots
+                if (snapshot.network == null) lostDefaultNetwork = defaultNetwork
+                else if (snapshot.network == lostDefaultNetwork) lostDefaultNetwork = null
+                defaultPath = if (snapshot.network == defaultNetwork && snapshot.link == null)
+                    snapshot.copy(link = defaultPath.link) else snapshot
+                checkDefaultInterfaceUpdate(snapshot.network)
+            }
         }
     }
 
     suspend fun stop() {
-        recoveryHold.reset()
-        releaseCellularBackup(force = true)
-        badNetworks.clear()
+        synchronized(this) {
+            monitoring = false
+            defaultPath = PhysicalNetworkSnapshot()
+            effectivePath = PhysicalNetworkSnapshot()
+            lostDefaultNetwork = null
+            reportedInterface = null
+            reportedIndex = null
+            releaseCellularBackup(force = true)
+            recoveryHold.reset()
+            badNetworks.clear()
+        }
         DefaultNetworkListener.stop(this)
     }
 
@@ -71,9 +95,24 @@ object DefaultNetworkMonitor {
         return DefaultNetworkListener.get()
     }
 
-    fun setListener(listener: InterfaceUpdateListener?) {
+    @Synchronized fun setListener(listener: InterfaceUpdateListener?) {
         this.listener = listener
-        checkDefaultInterfaceUpdate(defaultNetwork)
+        if (listener != null && monitoring) checkDefaultInterfaceUpdate(defaultNetwork, force = true)
+    }
+
+    private fun readSnapshot(network: Network?): PhysicalNetworkSnapshot<Network, LinkProperties> {
+        if (network == null || !isAvailable(network)) return PhysicalNetworkSnapshot()
+        return readPhysicalSnapshot(network)
+    }
+
+    private fun readPhysicalSnapshot(network: Network): PhysicalNetworkSnapshot<Network, LinkProperties> {
+        val manager = Application.connectivity
+        val caps = manager.getNetworkCapabilities(network) ?: return PhysicalNetworkSnapshot()
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return PhysicalNetworkSnapshot()
+        return PhysicalNetworkSnapshot(network, manager.getLinkProperties(network),
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL))
     }
 
     /**
@@ -96,6 +135,7 @@ object DefaultNetworkMonitor {
                     val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+                    if (!isAvailable(network)) return@mapNotNull null
                     Triple(
                         network,
                         !isPenalized(network),
@@ -110,6 +150,9 @@ object DefaultNetworkMonitor {
         }.getOrDefault(emptyList())
     }
 
+    private fun isAvailable(network: Network): Boolean =
+        network != lostDefaultNetwork && cellularPath.isAvailable(network)
+
     /** Сеть в штрафном ящике? Просроченные записи заодно убираем. */
     private fun isPenalized(network: Network): Boolean {
         val since = badNetworks[network] ?: return false
@@ -118,16 +161,6 @@ object DefaultNetworkMonitor {
             return false
         }
         return true
-    }
-
-    /**
-     * Пометить сеть, через которую только что не пошёл трафик. Зовёт сторож, когда пробы не
-     * прошли: это НАШ вердикт по факту, а не мнение системы, — и он важнее, потому что система
-     * своё «validated» снимает с опозданием или не снимает вовсе.
-     */
-    fun markCurrentNetworkBad() {
-        val network = reportedNetwork ?: defaultNetwork ?: return
-        badNetworks[network] = android.os.SystemClock.elapsedRealtime()
     }
 
     /** Забыть все штрафы — связь восстановилась, прошлые вердикты больше не актуальны. */
@@ -141,27 +174,34 @@ object DefaultNetworkMonitor {
      * не различались, и оба заканчивались бездействием.
      */
     fun hasAlternativeNetwork(): Boolean {
-        val current = reportedNetwork ?: defaultNetwork
+        val current = currentNetwork
         return usableNetworks().any { it != current }
     }
 
-    fun recoveryAlternative(): Network? {
-        val usable = usableNetworks()
+    @Synchronized internal fun recoveryAlternatives(): List<PhysicalNetworkSnapshot<Network, LinkProperties>> {
+        val usable = usableNetworks().map(::snapshotFor)
         val current = currentNetwork
-        if (!recoveryHold.allowed(android.os.SystemClock.elapsedRealtime(), current in usable)) return null
-        return usable.firstOrNull { it != current && !isPenalized(it) }
-            ?: usable.firstOrNull { it != current }
+        if (!recoveryHold.allowed(SystemClock.elapsedRealtime(), usable.any { it.network == current })) return emptyList()
+        return usable.filter { it.network != current && !it.captivePortal && interfaceIndex(it) != null }
+            .take(2)
     }
 
     /** Commit only the freshly probed network, never silently substitute another one. */
-    @Synchronized fun commitRecoveryNetwork(expected: Network?, target: Network): Boolean {
-        val usable = usableNetworks()
-        if (currentNetwork != expected || target !in usable || target == expected ||
-            !recoveryHold.allowed(android.os.SystemClock.elapsedRealtime(), expected in usable)) return false
-        markCurrentNetworkBad()
-        checkDefaultInterfaceUpdate(target, exact = true)
-        if (reportedNetwork != target) return false
-        recoveryHold.changed(android.os.SystemClock.elapsedRealtime())
+    @Synchronized internal fun commitRecoveryNetwork(
+        expected: PhysicalNetworkSnapshot<Network, LinkProperties>,
+        target: PhysicalNetworkSnapshot<Network, LinkProperties>,
+        isCurrent: () -> Boolean,
+    ): Boolean {
+        val network = target.network ?: return false
+        val cb = listener ?: return false
+        val index = interfaceIndex(target) ?: return false
+        if (!monitoring || effectivePath != expected || network == expected.network || target.captivePortal ||
+            snapshotFor(network) != target || readSnapshot(network) != target ||
+            !recoveryHold.allowed(SystemClock.elapsedRealtime(), expected.network in usableNetworks()) || !isCurrent()) return false
+        reportPath(cb, target, index)
+        expected.network?.let { badNetworks[it] = SystemClock.elapsedRealtime() }
+        recoveryHold.changed(SystemClock.elapsedRealtime())
+        notifyWatchdog(effectivePathChanged = true)
         return true
     }
 
@@ -169,16 +209,51 @@ object DefaultNetworkMonitor {
      * Попросить систему поднять мобильную сеть.
      *
      * Зачем. Пока телефон подключён к Wi-Fi, Android гасит модем ради батареи, и мобильной
-     * сети в списке просто НЕТ. Из-за этого «уйти на другую сеть» было некуда: и обычный
-     * выбор, и принудительный `preferAlternative` возвращали тот же мёртвый Wi-Fi — менять
-     * было не на что. Эта заявка поднимает модем, не трогая выбор системной «главной» сети.
+     * сети в списке просто НЕТ. Эта заявка поднимает модем, не трогая выбор системной
+     * «главной» сети.
      *
      * Держим заявку только на время сбоя: поднятый модем ест батарею, а трафик через него —
      * мобильные мегабайты. [releaseCellularBackup] зовётся, как только связь вернулась.
      */
-    fun requestCellularBackup() {
+    @Synchronized fun requestCellularBackup() {
         if (cellularRequest != null) return
-        val callback = object : ConnectivityManager.NetworkCallback() {}
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private fun update(transform: (RequestedCellularPath<Network, LinkProperties>) -> RequestedCellularPath<Network, LinkProperties>) {
+                DefaultNetworkListener.dispatch {
+                    synchronized(DefaultNetworkMonitor) {
+                        if (!monitoring || cellularRequest !== this) return@synchronized
+                        val previous = cellularPath
+                        val next = transform(previous)
+                        if (next == previous) return@synchronized
+                        cellularPath = next
+                        val effective = currentNetwork
+                        if (effective != null && next.affectsEffectivePath(effective, previous)) {
+                            checkDefaultInterfaceUpdate(defaultNetwork)
+                        } else if (next.snapshot.linkState == PhysicalLinkState.Ready &&
+                            !next.snapshot.captivePortal && next.snapshot.network != effective) {
+                            notifyWatchdog(effectivePathChanged = false)
+                        }
+                    }
+                }
+            }
+
+            override fun onAvailable(network: Network) = update {
+                val next = it.available(network)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) next else {
+                    // Pre-O devices do not guarantee initial link/capability callbacks.
+                    val initial = readPhysicalSnapshot(network)
+                    if (initial.network == network) next.copy(snapshot = initial) else next
+                }
+            }
+            override fun onLost(network: Network) = update { it.lost(network) }
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                update { it.withLink(network, linkProperties) }
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val captivePortal = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                update { it.withCapabilities(network, validated, captivePortal) }
+            }
+        }
         cellularRequest = callback
         runCatching {
             Application.connectivity.requestNetwork(
@@ -191,7 +266,8 @@ object DefaultNetworkMonitor {
         }.onFailure { cellularRequest = null }
     }
 
-    fun releaseCellularBackup(force: Boolean = false) {
+    @Synchronized fun releaseCellularBackup(force: Boolean = false) {
+        val callback = cellularRequest ?: return
         // A requested mobile path can disappear when its request is released while
         // Android still prefers broken Wi-Fi. Keep it until we leave it or stop VPN.
         val current = currentNetwork
@@ -200,9 +276,16 @@ object DefaultNetworkMonitor {
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
         }.getOrDefault(false)
         if (WatchdogNetworkHold.retainCellularBackup(cellular, current == defaultNetwork, force)) return
-        val callback = cellularRequest ?: return
         cellularRequest = null
+        cellularPath = RequestedCellularPath()
         runCatching { Application.connectivity.unregisterNetworkCallback(callback) }
+    }
+
+    @Synchronized fun releaseCellularBackupAfterConfirmation(expected: Network?, isCurrent: () -> Boolean) {
+        if (expected != null && effectivePath.network == expected &&
+            effectivePath.linkState == PhysicalLinkState.Ready && isCurrent()) {
+            releaseCellularBackup()
+        }
     }
 
     /**
@@ -214,90 +297,72 @@ object DefaultNetworkMonitor {
      * ТУ ЖЕ мёртвую сеть. Теперь выбираем работающую: если главная не проходит проверку
      * системы, а рядом есть живая (обычно мобильная) — уходим на неё автоматически.
      *
-     * @param preferAlternative просит намеренно взять ДРУГУЮ сеть, чем сейчас: так сторож
-     * уводит нас с сети, которая по всем признакам «жива», но трафик через неё не идёт.
      */
-    private fun pickNetwork(preferred: Network?, preferAlternative: Boolean): Network? {
-        val cm = Application.connectivity
+    private fun pickNetwork(preferred: Network?): Network? {
         val usable = usableNetworks()
-        if (usable.isEmpty()) return preferred
-        val current = reportedNetwork
-        if (current != null && current in usable &&
-            !recoveryHold.allowed(android.os.SystemClock.elapsedRealtime(), true)) return current
-
-        if (preferAlternative) {
-            usable.firstOrNull { it != preferred }?.let { return it }
-            return preferred
-        }
+        if (usable.isEmpty()) return preferred?.takeIf(::isAvailable)
+        val current = currentNetwork
+        if (current != null && current in usable && effectivePath.linkState == PhysicalLinkState.Ready &&
+            (!recoveryHold.allowed(SystemClock.elapsedRealtime(), true) ||
+                (preferred != current && defaultPath.linkState == PhysicalLinkState.WaitingForLink))) return current
 
         // Системная «главная» устраивает, только если она реально работает: система не
         // возражает И мы сами не видели через неё отказов (штрафной ящик). Без второй половины
         // проверки любой колбэк возвращал нас на мёртвый Wi-Fi сразу после ухода с него.
-        val preferredOk = preferred != null && !isPenalized(preferred) && runCatching {
-            cm.getNetworkCapabilities(preferred)
-                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        }.getOrDefault(false)
+        val preferredOk = preferred != null && preferred in usable && !isPenalized(preferred) &&
+            defaultPath.validated && !defaultPath.captivePortal
         if (preferredOk) return preferred
 
         return usable.firstOrNull() ?: preferred
     }
 
-    /**
-     * Пересобрать выбор сети и сообщить его ядру. Зовётся при смене сети и сторожем, когда
-     * трафик встал: пере-выбор + перезагрузка конфига возвращают связь без участия человека.
-     */
-    fun reevaluate(preferAlternative: Boolean = false) {
-        // При принудительном уходе отталкиваемся от сети, которую РЕАЛЬНО отдали ядру: системная
-        // «главная» после прошлого ухода осталась прежней, и «любая, кроме неё» вернула бы нас
-        // ровно туда, откуда мы только что ушли.
-        val from = if (preferAlternative) reportedNetwork ?: defaultNetwork else defaultNetwork
-        checkDefaultInterfaceUpdate(from, preferAlternative)
+    @Synchronized
+    private fun checkDefaultInterfaceUpdate(newNetwork: Network?, force: Boolean = false) {
+        val target = snapshotFor(pickNetwork(newNetwork))
+        val index = interfaceIndex(target)
+        val ready = if (index == null) target.copy(link = null) else target
+        val changed = ready != effectivePath || index != reportedIndex
+        if (!changed && !force) return
+        reportPath(listener, ready, index)
+        if (changed) notifyWatchdog(effectivePathChanged = true)
     }
 
-    @Synchronized
-    private fun checkDefaultInterfaceUpdate(newNetwork: Network?, preferAlternative: Boolean = false, exact: Boolean = false) {
-        val listener = listener ?: return
-        val target = if (exact) newNetwork else pickNetwork(newNetwork, preferAlternative)
-        if (target != null) {
-            for (times in 0 until 10) {
-                val linkProperties = Application.connectivity.getLinkProperties(target)
-                if (linkProperties == null) {
-                    Thread.sleep(100)
-                    continue
-                }
-                var interfaceIndex: Int
-                try {
-                    interfaceIndex = NetworkInterface.getByName(linkProperties.interfaceName).index
-                } catch (e: Exception) {
-                    Thread.sleep(100)
-                    continue
-                }
-                // Отдаём интерфейс ядру. Пишем в журнал только смену — иначе засорим повторами.
-                if (reportedInterface != linkProperties.interfaceName) {
-                    io.nekohasekai.sfa.utils.AppEventLog.log(
-                        "сеть",
-                        "интерфейс → ${linkProperties.interfaceName}",
-                    )
-                }
-                reportedInterface = linkProperties.interfaceName
-                reportedNetwork = target
-                releaseCellularBackup()
-                listener.updateDefaultInterface(linkProperties.interfaceName, interfaceIndex, false, false)
-                // Цикл — это ретраи на случай, если свойства сети ещё не готовы. Данные получены,
-                // повторять нечего: без выхода ядро дёргалось 10 раз подряд на каждое событие сети.
-                return
-            }
-        } else {
-            reportedInterface = null
-            reportedNetwork = null
-            listener.updateDefaultInterface("", -1, false, false)
+    private fun snapshotFor(network: Network?): PhysicalNetworkSnapshot<Network, LinkProperties> =
+        when {
+            network == null || !isAvailable(network) -> PhysicalNetworkSnapshot()
+            network == defaultPath.network -> defaultPath
+            else -> cellularPath.snapshotFor(network) ?: readSnapshot(network)
         }
+
+    private fun interfaceIndex(snapshot: PhysicalNetworkSnapshot<Network, LinkProperties>): Int? {
+        val name = snapshot.link?.interfaceName ?: return null
+        return runCatching { NetworkInterface.getByName(name)?.index?.takeIf { it > 0 } }.getOrNull()
+    }
+
+    private fun reportPath(
+        callback: InterfaceUpdateListener?,
+        path: PhysicalNetworkSnapshot<Network, LinkProperties>,
+        index: Int?,
+    ) {
+        val name = path.link?.interfaceName
+        if (effectivePath.linkState != path.linkState || reportedInterface != name) {
+            AppEventLog.log("сеть", "physicalLink=${path.linkState.name}" + if (name != null) " · интерфейс → $name" else "")
+        }
+        callback?.updateDefaultInterface(name.orEmpty(), index ?: -1, false, false)
+        reportedInterface = name
+        reportedIndex = index
+        effectivePath = path
+    }
+
+    private fun notifyWatchdog(effectivePathChanged: Boolean) {
+        runCatching { onNetworkChanged?.invoke(effectivePathChanged) }
     }
 
     /** Имя интерфейса, который сейчас отдан ядру, — для журнала сторожа. */
     @Volatile
     var reportedInterface: String? = null
         private set
+    private var reportedIndex: Int? = null
 
     /**
      * Сеть, которая сейчас реально отдана ядру. Это НЕ всегда [defaultNetwork]: после
@@ -306,8 +371,10 @@ object DefaultNetworkMonitor {
      * идёт (точнее, не идёт) трафик.
      */
     @Volatile
-    private var reportedNetwork: Network? = null
+    private var effectivePath = PhysicalNetworkSnapshot<Network, LinkProperties>()
 
     /** The physical network handed to the core can differ from Android's default. */
-    val currentNetwork: Network? get() = reportedNetwork ?: defaultNetwork
+    internal val currentPath: PhysicalNetworkSnapshot<Network, LinkProperties> get() = effectivePath
+    val currentNetwork: Network? get() = effectivePath.network
+    val isWaitingForLink: Boolean get() = effectivePath.linkState == PhysicalLinkState.WaitingForLink
 }

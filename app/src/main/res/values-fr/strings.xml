@@ -777,7 +777,7 @@
     <string name="health_requests_failed">Échec des nouvelles requêtes</string>
     <string name="health_requests_failed_hint">Le serveur choisi n’a pas répondu aux requêtes de contrôle. La cause exacte est inconnue.</string>
     <string name="health_partial">Connexion partiellement disponible</string>
-    <string name="health_partial_hint">Du trafic existant a été détecté, mais les nouvelles requêtes de contrôle ont échoué.</string>
+    <string name="health_partial_hint">Certaines requêtes peuvent aboutir. La route actuelle est vérifiée en partie.</string>
     <string name="health_check_unavailable">Vérification indisponible</string>
     <string name="health_check_unavailable_hint">La vérification n’a pas pu se terminer. Cela ne prouve pas une panne du serveur.</string>
     <string name="health_profile_problem">Vérifiez le profil</string>

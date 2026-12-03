@@ -777,7 +777,7 @@
     <string name="health_requests_failed">Fallaron las nuevas solicitudes</string>
     <string name="health_requests_failed_hint">El servidor elegido no respondió a las solicitudes de control. Se desconoce la causa exacta.</string>
     <string name="health_partial">Conexión parcialmente operativa</string>
-    <string name="health_partial_hint">Se detectó tráfico existente, pero fallaron las nuevas solicitudes de control.</string>
+    <string name="health_partial_hint">Algunas solicitudes pueden funcionar. La ruta actual solo se ha verificado parcialmente.</string>
     <string name="health_check_unavailable">Comprobación no disponible</string>
     <string name="health_check_unavailable_hint">No se pudo completar la comprobación. Esto no demuestra un fallo del servidor.</string>
     <string name="health_profile_problem">Revisa el perfil</string>

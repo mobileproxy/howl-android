@@ -24,22 +24,36 @@ class WatchdogObservation(val identity: WatchdogIdentity, val startedAt: Long) {
         belongsToSession(other) && now - startedAt in 0..DEADLINE_MS
 }
 
-/** Three exhausted searches before the first reload. A reload keeps the backoff until verified recovery. */
+/** Limit core reloads until the VPN responds again. Keep probing without reloading. */
 class WatchdogRestartBackoff {
+    private companion object {
+        const val MAX_RELOADS = 2
+        const val FIRST_RELOAD_DELAY_MS = 30_000L
+        const val RESERVE_RECHECK_MS = 120_000L
+    }
+
     private var exhausted = 0
     private var reloads = 0
     private var dueAt: Long? = null
+    private var nextSearchAt = 0L
 
     @Synchronized fun exhausted(now: Long) {
+        if (reloads >= MAX_RELOADS) {
+            nextSearchAt = now + RESERVE_RECHECK_MS
+            return
+        }
         if (++exhausted >= 3) scheduleIfIdle(now)
     }
 
-    @Synchronized fun scheduleIfIdle(now: Long) {
-        if (dueAt == null) dueAt = now + delayMs()
+    @Synchronized fun scheduleIfIdle(now: Long): Boolean {
+        if (reloads >= MAX_RELOADS) return false
+        if (dueAt == null) dueAt = now + (FIRST_RELOAD_DELAY_MS shl reloads)
+        return true
     }
 
     @Synchronized fun pending() = dueAt != null
     @Synchronized fun due(now: Long) = dueAt?.let { now >= it } == true
+    @Synchronized fun maySearch(now: Long) = now >= nextSearchAt
 
     @Synchronized fun started() {
         reloads++
@@ -47,13 +61,17 @@ class WatchdogRestartBackoff {
         dueAt = null
     }
 
-    @Synchronized fun reset() {
+    /** A new network makes old probe results stale, but repeated handoffs do not grant more reloads. */
+    @Synchronized fun networkChanged() {
         exhausted = 0
-        reloads = 0
         dueAt = null
+        nextSearchAt = 0L
     }
 
-    private fun delayMs() = 30_000L shl reloads.coerceAtMost(2)
+    @Synchronized fun reset() {
+        reloads = 0
+        networkChanged()
+    }
 }
 
 /** The selector proof rules out a bypass-only success. HTTPS exercises the Android VPN path. */

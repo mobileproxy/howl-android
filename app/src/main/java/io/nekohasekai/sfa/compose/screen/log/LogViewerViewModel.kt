@@ -19,7 +19,7 @@ interface LogViewerViewModel {
     fun toggleSelectionMode()
     fun toggleLogSelection(index: Int)
     fun clearSelection()
-    fun getSelectedLogsText(): String
-    fun getAllLogsText(): String
+    fun getSelectedLogsForExport(): String
+    fun getVisibleLogsForExport(): String
     fun requestClearLogs()
 }

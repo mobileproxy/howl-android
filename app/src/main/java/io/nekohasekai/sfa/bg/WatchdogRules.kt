@@ -25,6 +25,9 @@ object WatchdogRules {
     /** Сколько ещё ждать до первой проверки после запуска сторожа. */
     fun firstCheckWaitMs(sinceStartMs: Long): Long = (MIN_FIRST_CHECK_MS - sinceStartMs).coerceAtLeast(0L)
 
+    fun networkCheckWaitMs(sinceStartMs: Long, untilResumeMs: Long): Long =
+        maxOf(5_000L, firstCheckWaitMs(sinceStartMs), untilResumeMs)
+
     /**
      * Пропустить ли проверку. Три случая: сторож только что запущен; только что начиналась
      * другая проверка; идёт сбой, а прошлая проверка закончилась меньше 10 с назад — иначе
