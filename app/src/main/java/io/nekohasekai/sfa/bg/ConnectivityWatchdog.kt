@@ -246,6 +246,14 @@ object ConnectivityWatchdog {
     private class RecoveryState(val identity: WatchdogIdentity, val revision: Long, var lastHealAt: Long) {
         var recovering = false
         val visitedReserves = mutableSetOf<String>()
+        val attemptedReserves = mutableSetOf<String>()
+        val unconfirmedReserves = mutableSetOf<String>()
+
+        fun clearReserveProgress() {
+            visitedReserves.clear()
+            attemptedReserves.clear()
+            unconfirmedReserves.clear()
+        }
     }
     @Volatile private var recoveryState: RecoveryState? = null
 
@@ -284,13 +292,20 @@ object ConnectivityWatchdog {
     }
     private fun now() = SystemClock.elapsedRealtime()
 
-    private fun identity() = WatchdogIdentity(scope ?: this, Settings.selectedProfile, ProfileTags.selector,
-        selectorSelected, selectorSelected?.takeIf { it != ProfileTags.auto } ?: autoSelected, observationGeneration.get(),
-        DefaultNetworkMonitor.currentNetwork)
+    private fun identity(): WatchdogIdentity {
+        val path = DefaultNetworkMonitor.currentPath
+        return WatchdogIdentity(scope ?: this, Settings.selectedProfile, ProfileTags.selector,
+            selectorSelected, selectorSelected?.takeIf { it != ProfileTags.auto } ?: autoSelected, observationGeneration.get(),
+            path.network, path)
+    }
 
-    private fun observationCurrent(observation: WatchdogObservation, ticket: SoftSwitch.Ticket) =
+    private fun observationCurrent(observation: WatchdogObservation, ticket: SoftSwitch.Ticket,
+        requireLivePath: Boolean = true) =
         scope?.isActive == true && Settings.watchdogEnabled && Settings.startedByUser &&
-            SoftSwitching.choices.valid(ticket) && observation.current(identity(), now())
+            SoftSwitching.choices.valid(ticket) && observation.current(identity(), now()) &&
+            (!requireLivePath || (observation.identity.network as? android.net.Network)
+                ?.let(DefaultNetworkMonitor::isLivePath) != false) &&
+            Settings.startedByUser && SoftSwitching.choices.valid(ticket) && observation.current(identity(), now())
 
     private fun sameSession(observation: WatchdogObservation, ticket: SoftSwitch.Ticket) =
         scope?.isActive == true && Settings.watchdogEnabled && Settings.startedByUser &&
@@ -340,7 +355,7 @@ object ConnectivityWatchdog {
         // многочасовой обрыв, которого не было.
         appendLog("сторож запущен, счётчики сброшены")
         checkGate = WatchdogCheckGate(newScope, FIRST_CHECK_DELAY_MS,
-            { if (consecutiveFailures > 0 || healAttempts > 0) CHECK_INTERVAL_FAILING_MS else CHECK_INTERVAL_MS }) {
+            { if (hasPendingRecovery()) CHECK_INTERVAL_FAILING_MS else CHECK_INTERVAL_MS }) {
             checkOnce(it, newScope)
         }
         newScope.launch { watchUserPresence() }
@@ -364,8 +379,10 @@ object ConnectivityWatchdog {
         scheduleNextAlarm()
     }
 
+    private fun hasPendingRecovery() = consecutiveFailures > 0 || healAttempts > 0 || restartBackoff.pending()
+
     private fun scheduleNextAlarm() {
-        val failing = consecutiveFailures > 0 || healAttempts > 0
+        val failing = hasPendingRecovery()
         WatchdogAlarm.schedule(if (failing) CHECK_INTERVAL_FAILING_MS else CHECK_INTERVAL_MS)
     }
 
@@ -711,11 +728,11 @@ object ConnectivityWatchdog {
     }
 
     private suspend fun checkBody(trigger: String, observation: WatchdogObservation, ticket: SoftSwitch.Ticket) {
-        val recovery = recoveryFor(observation, ticket) ?: return
         if (DefaultNetworkMonitor.isWaitingForLink) {
-            publishHealth(observation, ticket, HealthEvidence(selected = ProbeFinding.Unavailable))
+            publishHealth(observation, ticket, HealthEvidence(selected = ProbeFinding.Unavailable), requireLivePath = false)
             return
         }
+        val recovery = recoveryFor(observation, ticket) ?: return
         // Нет сети вообще (самолётный режим, нет сигнала) — не наша беда, чинить нечего.
         if (DefaultNetworkMonitor.currentNetwork == null) {
             consecutiveFailures = 0
@@ -727,20 +744,21 @@ object ConnectivityWatchdog {
         val protocol = NodeSites.current[observation.identity.node]?.proto
         val openConnect = protocol.equals("openconnect", ignoreCase = true)
         val state = underlyingNetwork()
-        if (BoxService.activeInstance?.coreRecoveryFailed == true) {
+        val coreReady = BoxService.activeInstance?.watchdogCoreReady()
+        if (coreReady == true) restartBackoff.coreReady()
+        if (coreReady == false) {
             if (state == UnderlyingNetwork.CAPTIVE_PORTAL) {
                 publishHealth(observation, ticket, HealthEvidence(captiveHint = true))
                 return
             }
-            if (!restartBackoff.scheduleIfIdle(now())) {
+            if (!restartBackoff.scheduleIfIdle(now(), stoppedCore = true)) {
                 publishHealth(observation, ticket, HealthEvidence(selected = ProbeFinding.Unavailable))
                 return
             }
             markRecovering(observation, ticket)
-            consecutiveFailures = FAILURES_BEFORE_HEAL
             if (restartBackoff.due(now()) &&
                 probeRunner.run(PROBE_TIMEOUT_MS.toLong()) { underlyingReachable(it) } == WatchdogProbeResult.Reachable)
-                restartCore(observation, ticket)
+                restartCore(observation, ticket, requireStopped = true)
             return
         }
         val vpnTarget = (autoNodes + selectorNodes).any { it.first == observation.identity.node }
@@ -824,6 +842,7 @@ object ConnectivityWatchdog {
         // Fresh response through the selected exit is distinct from bypass DNS and old flows.
         // Old traffic may continue while NEW requests fail; do not let it hide that failure.
         if (selectedResult == WatchdogProbeResult.Reachable) {
+            if (!observationCurrent(observation, ticket)) return
             // Проверку разбудило «залипание», а связь в порядке — так выглядит большая выгрузка:
             // наружу идут байты, а обратно только подтверждения TCP, которых счётчик ядра не
             // видит. Отмечаем в журнале (редко), чтобы при разборе было видно, почему сторож
@@ -860,7 +879,7 @@ object ConnectivityWatchdog {
             // Связь есть — значит парк не при чём: обнуляем счётчик кругов и разрешаем снова
             // сообщить о переходе в редкий режим, если авария повторится.
             recovery.recovering = false
-            recovery.visitedReserves.clear()
+            recovery.clearReserveProgress()
             restartBackoff.reset()
             DefaultNetworkMonitor.releaseCellularBackupAfterConfirmation(observation.identity.network as? android.net.Network) {
                 observationCurrent(observation, ticket)
@@ -947,14 +966,15 @@ object ConnectivityWatchdog {
         }
     }
 
-    private fun publishHealth(observation: WatchdogObservation, ticket: SoftSwitch.Ticket, evidence: HealthEvidence) {
-        if (!observationCurrent(observation, ticket)) return
-        val health = activeHealth?.takeIf { it.first === observation }?.second ?: return
-        if (HealthRuntime.monitor.observe(health, evidence)) {
-            val preference = observation.identity.selector?.let { SelectionPreferenceRuntime.store.read(observation.identity.profile, it) }
-            HealthRuntime.monitor.setTemporaryFallback(preference != null && preference.target != observation.identity.selection)
-            AndroidLifecycleDiagnostics.observation(health, HealthRuntime.view())
-        }
+    private fun publishHealth(observation: WatchdogObservation, ticket: SoftSwitch.Ticket, evidence: HealthEvidence,
+        requireLivePath: Boolean = true): Boolean {
+        if (!observationCurrent(observation, ticket, requireLivePath)) return false
+        val health = activeHealth?.takeIf { it.first === observation }?.second ?: return false
+        if (!HealthRuntime.monitor.observe(health, evidence)) return false
+        val preference = observation.identity.selector?.let { SelectionPreferenceRuntime.store.read(observation.identity.profile, it) }
+        HealthRuntime.monitor.setTemporaryFallback(preference != null && preference.target != observation.identity.selection)
+        AndroidLifecycleDiagnostics.observation(health, HealthRuntime.view())
+        return true
     }
 
     private fun markRecovering(observation: WatchdogObservation, ticket: SoftSwitch.Ticket) {
@@ -1083,15 +1103,16 @@ object ConnectivityWatchdog {
             expected.selector, expected.node, expected.network, ticket.revision))
         activeHealth = confirmation to health
         if (verified == WatchdogProbeResult.Reachable) {
-            publishHealth(confirmation, ticket, HealthEvidence(selected = ProbeFinding.Responded, systemDns = http.dns,
-                systemHttp = http.http, vpnHttpRequired = BoxService.activeInstance?.usesVpn == true))
+            if (!publishHealth(confirmation, ticket, HealthEvidence(selected = ProbeFinding.Responded, systemDns = http.dns,
+                    systemHttp = http.http, vpnHttpRequired = BoxService.activeInstance?.usesVpn == true)))
+                return WatchdogProbeResult.Unavailable
             restartBackoff.reset()
             DefaultNetworkMonitor.releaseCellularBackupAfterConfirmation(expected.network as? android.net.Network) {
                 observationCurrent(confirmation, ticket)
             }
             recoveryFor(confirmation, ticket)?.let {
                 it.recovering = false
-                it.visitedReserves.clear()
+                it.clearReserveProgress()
             }
             consecutiveFailures = 0
             healAttempts = 0
@@ -1106,8 +1127,8 @@ object ConnectivityWatchdog {
         return verified
     }
 
-    private suspend fun restartCore(observation: WatchdogObservation, ticket: SoftSwitch.Ticket) {
-        BoxService.activeInstance?.recoverCore(ticket, { observationCurrent(observation, ticket) }) {
+    private suspend fun restartCore(observation: WatchdogObservation, ticket: SoftSwitch.Ticket, requireStopped: Boolean = false) {
+        BoxService.activeInstance?.recoverCore(ticket, requireStopped, { observationCurrent(observation, ticket) }) {
             restartBackoff.started()
             appendLog("coreRecovery=START")
         }
@@ -1115,7 +1136,7 @@ object ConnectivityWatchdog {
 
     private suspend fun recoverServers(observation: WatchdogObservation, ticket: SoftSwitch.Ticket, allowCoreRestart: Boolean) {
         val recovery = recoveryFor(observation, ticket) ?: return
-        if (allowCoreRestart && restartBackoff.pending()) {
+        if (allowCoreRestart && restartBackoff.pendingForLiveRoute()) {
             if (restartBackoff.due(now())) restartCore(observation, ticket)
             return
         }
@@ -1137,10 +1158,17 @@ object ConnectivityWatchdog {
         var expectedRoute = id
         fun currentRoute() = observationCurrent(WatchdogObservation(expectedRoute, observation.startedAt), ticket)
         val order = WatchdogRules.order(eligible, sites, listOfNotNull(initial))
-        val search = searchWatchdogReserves(order.filterNot { it in recovery.visitedReserves }, sameCity,
+            .filterNot { it in recovery.visitedReserves }.sortedBy { it in recovery.attemptedReserves }
+        val untouched = order.filterNot { it in recovery.unconfirmedReserves }
+        val skippedUnconfirmed = untouched.isNotEmpty() && untouched.size != order.size
+        if (untouched.isEmpty()) recovery.unconfirmedReserves.clear()
+        val search = searchWatchdogReserves(if (skippedUnconfirmed) untouched else order, sameCity,
             current = ::currentRoute,
             measure = { group, preferred ->
-                probeReserveBatch(group, 9400, preferred = preferred) { probe.measure(it, 2) }.also { results ->
+                recovery.attemptedReserves.addAll(group)
+                probeReserveBatch(group, 9400, preferred = preferred, completed = { result ->
+                    if (result.completed && result.delay == null && currentRoute()) recovery.visitedReserves.add(result.tag)
+                }) { probe.measure(it, 2) }.also { results ->
                     AppEventLog.log("сторож",
                         "reserveBatch scheduled=${group.size} completed=${results.count { it.completed }} alive=${results.count { it.delay != null }}",
                         repeatScope = observation.identity)
@@ -1151,12 +1179,15 @@ object ConnectivityWatchdog {
                     candidate.tag, candidate.delay!!)
                 val applied = expectedRoute.copy(selection = candidate.tag, node = candidate.tag)
                 if (identity() == applied && sameSession(observation, ticket)) expectedRoute = applied
+                else if (result == WatchdogProbeResult.Unavailable && currentRoute())
+                    recovery.unconfirmedReserves.add(candidate.tag)
                 result
             },
-            consumed = { recovery.visitedReserves.add(it) })
-        if (currentRoute() && search in setOf(ReserveSearchOutcome.Deadline, ReserveSearchOutcome.Exhausted)) {
-            if (search == ReserveSearchOutcome.Exhausted) recovery.visitedReserves.clear()
-            if (allowCoreRestart) restartBackoff.exhausted(now())
+            consumed = { recovery.visitedReserves.add(it) }, batchSize = 12)
+        if (currentRoute() && search in setOf(ReserveSearchOutcome.Deadline, ReserveSearchOutcome.Exhausted, ReserveSearchOutcome.Unavailable)) {
+            if (search != ReserveSearchOutcome.Deadline) recovery.clearReserveProgress()
+            if (allowCoreRestart && search == ReserveSearchOutcome.Exhausted && !skippedUnconfirmed)
+                restartBackoff.exhausted(now())
             appendLog("reserveSearch=$search restartPending=${restartBackoff.pending()}")
         }
     }

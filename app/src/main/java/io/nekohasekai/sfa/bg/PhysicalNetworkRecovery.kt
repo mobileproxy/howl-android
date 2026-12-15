@@ -21,6 +21,10 @@ internal data class PhysicalNetworkSnapshot<N : Any, L : Any>(
             else -> PhysicalLinkState.Ready
         }
 
+    fun matchesLivePath(live: PhysicalNetworkSnapshot<N, L>): Boolean =
+        linkState == PhysicalLinkState.Ready && network == live.network && link == live.link &&
+            captivePortal == live.captivePortal
+
     fun available(next: N): PhysicalNetworkSnapshot<N, L> =
         if (network == next) this else PhysicalNetworkSnapshot(network = next)
 

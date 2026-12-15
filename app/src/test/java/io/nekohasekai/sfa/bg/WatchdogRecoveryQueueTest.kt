@@ -2,6 +2,7 @@ package io.nekohasekai.sfa.bg
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.currentTime
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -52,8 +53,28 @@ class WatchdogRecoveryQueueTest {
                 else group.map { ReserveMeasurement(it, null, false) }
             },
             apply = { WatchdogProbeResult.NoResponse })
-        assertEquals(listOf((1..6).map(Int::toString), listOf("7", "8"), (2..6).map(Int::toString)), batches)
-        assertEquals(ReserveSearchOutcome.Exhausted, outcome)
+        assertEquals(listOf((1..6).map(Int::toString), listOf("7", "8"), (2..7).map(Int::toString), listOf("8")), batches)
+        assertEquals(ReserveSearchOutcome.Unavailable, outcome)
+    }
+
+    @Test fun unavailableMeasurementsDoNotCountAsFailedOrHideLaterReserves() = runTest {
+        val nodes = (1..7).map(Int::toString)
+        val consumed = mutableListOf<String>()
+        val outcome = searchWatchdogReserves(nodes, emptySet(), current = { true },
+            measure = { group, _ -> group.map { tag ->
+                ReserveMeasurement(tag, if (tag == "7") 50 else null, completed = tag in setOf("6", "7"))
+            } },
+            apply = { WatchdogProbeResult.Reachable }, consumed = { consumed.add(it) })
+        assertEquals(ReserveSearchOutcome.Recovered, outcome)
+        assertEquals(listOf("6"), consumed)
+    }
+
+    @Test fun unknownConfirmationKeepsTheAppliedRouteForRechecking() = runTest {
+        val outcome = searchWatchdogReserves(listOf("one", "two"), emptySet(), current = { true },
+            measure = { group, _ -> group.mapIndexed { index, tag -> ReserveMeasurement(tag, 20 + index, true) } },
+            apply = { assertEquals("one", it.tag); WatchdogProbeResult.Unavailable },
+            consumed = { error("An unconfirmed route cannot be marked failed") })
+        assertEquals(ReserveSearchOutcome.Unconfirmed, outcome)
     }
 
     @Test fun sameCityGetsOnlyShortHeadStartAndLosesWhenLatencyGapIsTooLarge() = runTest {
@@ -108,6 +129,26 @@ class WatchdogRecoveryQueueTest {
         }
         assertEquals(listOf(ReserveMeasurement("works", 42, true)), result)
         assertTrue(cancelled)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun replacementProbeStartsWhenOneOfSixSlotsFrees() = runTest {
+        var active = 0
+        var peak = 0
+        var seventhStarted = -1L
+        val result = probeReserveBatch((1..7).map(Int::toString), 1000) { tag ->
+            peak = maxOf(peak, ++active)
+            try {
+                when (tag) {
+                    "1" -> { delay(100); null }
+                    "7" -> { seventhStarted = currentTime; 20 }
+                    else -> { delay(900); null }
+                }
+            } finally { active-- }
+        }
+        assertEquals(6, peak)
+        assertEquals(100L, seventhStarted)
+        assertEquals("7", rankReserves(result, emptySet()).first().tag)
     }
     @Test fun timeoutAndExceptionRemainUnknownAndCompletedFailureIsDistinct() = runBlocking {
         val result = probeReserveBatch(listOf("timeout", "exception", "failed"), 30) {

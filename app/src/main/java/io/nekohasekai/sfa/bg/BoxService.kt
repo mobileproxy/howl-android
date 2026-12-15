@@ -71,8 +71,8 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     private class AppliedCore(val profile: Long, val content: String, val options: () -> OverrideOptions)
     private var appliedCore: AppliedCore? = null
     @Volatile
-    internal var coreRecoveryFailed = false
-        private set
+    private var nativeStopRequested = false
+    internal fun mayEstablishTunnel() = Settings.startedByUser && !nativeStopRequested
     companion object {
         private const val PROFILE_UPDATE_INTERVAL = 15L * 60 * 1000 // 15 minutes in milliseconds
         private const val TAG = "BoxService"
@@ -280,6 +280,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     override fun serviceStop() {
+        nativeStopRequested = true
         // Конец работы службы в журнале раньше не отмечался: между «[старт]» и следующим
         // «[старт]» нельзя было понять, VPN работал всё это время или был выключён.
         // Формулировка отличается от штатного выключения (см. stopService) намеренно:
@@ -326,17 +327,30 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }
     }
 
-    internal suspend fun recoverCore(ticket: SoftSwitch.Ticket,
+    private fun nativeReady(): Boolean? = if (activeInstance !== this || !running ||
+        nativeStopRequested || status.value != Status.Started || !::commandServer.isInitialized) null
+        else runCatching { commandServer.ready() }.getOrNull()
+
+    internal fun watchdogCoreReady(): Boolean? {
+        if (!serviceMutex.tryLock()) return null
+        return try { nativeReady() } finally { serviceMutex.unlock() }
+    }
+
+    internal suspend fun recoverCore(ticket: SoftSwitch.Ticket, requireStopped: Boolean,
         current: () -> Boolean, onStart: () -> Unit) {
         serviceMutex.withLock {
             val choices = SoftSwitching.choices
             choices.recoverCore(ticket) reload@ {
                 val applied = appliedCore ?: return@reload
-                val network = DefaultNetworkMonitor.currentNetwork
-                fun canRestart() = activeInstance === this && Settings.startedByUser && Settings.watchdogEnabled &&
-                    choices.valid(ticket) && Settings.selectedProfile == applied.profile && network != null &&
-                    DefaultNetworkMonitor.currentNetwork == network &&
-                    (!usesVpn || android.net.VpnService.prepare(service) == null)
+                val path = DefaultNetworkMonitor.currentPath
+                val network = path.network
+                fun requested() = activeInstance === this && Settings.startedByUser && Settings.watchdogEnabled &&
+                    choices.valid(ticket) && Settings.selectedProfile == applied.profile &&
+                    !nativeStopRequested && DefaultNetworkMonitor.currentPath == path
+                fun canRestart() = network != null && requested() &&
+                    (!requireStopped || nativeReady() == false) &&
+                    (!usesVpn || android.net.VpnService.prepare(service) == null) &&
+                    DefaultNetworkMonitor.isLivePath(network) && requested()
                 if (!current() || !canRestart()) return@reload
                 withContext(NonCancellable) {
                     if (!current() || !canRestart()) return@withContext
@@ -346,12 +360,12 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                         if (canRestart()) {
                             onStart()
                             val startedAt = SystemClock.elapsedRealtime()
-                            coreRecoveryFailed = try {
+                            val restarted = try {
                                 commandServer.startOrReloadService(applied.content, applied.options())
-                                false
-                            } catch (_: Exception) { true }
+                                true
+                            } catch (_: Exception) { false }
                             AppEventLog.log("reliability",
-                                "coreRecoveryApplied=${!coreRecoveryFailed} elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
+                                "coreRecoveryApplied=$restarted elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                         }
                     } finally {
                         if (activeInstance === this@BoxService && Settings.startedByUser) {
@@ -441,7 +455,6 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         )
         val acceptedContent = accepted.assembled
         appliedCore = AppliedCore(profile.id, acceptedContent, ::options)
-        coreRecoveryFailed = false
         if (accepted.prepared.backup) {
             AppEventLog.log("профиль", Application.application.getString(R.string.profile_safe_backup))
         }
@@ -617,6 +630,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             service.stopSelf()
             return Service.START_NOT_STICKY
         }
+        nativeStopRequested = false
         status.value = Status.Starting
         // ★ Перезапуск после убийства системой: Android отдаёт intent == null. Отличать важно —
         // при таком старте нельзя слепо считать, что VPN хочет человек: он мог выключить его

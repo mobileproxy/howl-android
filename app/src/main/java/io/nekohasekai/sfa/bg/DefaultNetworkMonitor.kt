@@ -375,6 +375,15 @@ object DefaultNetworkMonitor {
 
     /** The physical network handed to the core can differ from Android's default. */
     internal val currentPath: PhysicalNetworkSnapshot<Network, LinkProperties> get() = effectivePath
+
+    /** A probe can finish before Android delivers the callback for a lost or replaced link. */
+    internal fun isLivePath(expected: Network): Boolean {
+        val bound = effectivePath
+        if (bound.network != expected) return false
+        return runCatching { bound.matchesLivePath(readSnapshot(expected)) && effectivePath == bound }
+            .getOrDefault(false)
+    }
+
     val currentNetwork: Network? get() = effectivePath.network
     val isWaitingForLink: Boolean get() = effectivePath.linkState == PhysicalLinkState.WaitingForLink
 }

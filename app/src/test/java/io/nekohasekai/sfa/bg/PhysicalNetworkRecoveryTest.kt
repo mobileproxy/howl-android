@@ -10,6 +10,14 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhysicalNetworkRecoveryTest {
+    @Test fun resultIsStaleWhenAndroidLostOrReplacedTheLinkBeforeTheCallback() {
+        val bound = PhysicalNetworkSnapshot("wifi", "first-route", validated = true)
+        assertTrue(bound.matchesLivePath(bound.copy(validated = false)))
+        assertFalse(bound.matchesLivePath(PhysicalNetworkSnapshot()))
+        assertFalse(bound.matchesLivePath(bound.copy(link = "new-route")))
+        assertFalse(bound.matchesLivePath(bound.copy(captivePortal = true)))
+    }
+
     @Test fun linkReadyOnSameNetworkTriggersCheck() {
         val waiting = PhysicalNetworkSnapshot<String, String>().available("wifi")
         val ready = waiting.withLink("wifi", "route-v1")

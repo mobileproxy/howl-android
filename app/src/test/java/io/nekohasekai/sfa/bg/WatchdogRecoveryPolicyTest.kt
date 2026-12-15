@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WatchdogRecoveryPolicyTest {
+    @Test fun stoppedCoreTimerCannotReloadAnAlreadyRunningCore() {
+        val backoff = WatchdogRestartBackoff()
+        assertTrue(backoff.scheduleIfIdle(0, stoppedCore = true))
+        assertTrue(backoff.due(30_000))
+        assertFalse(backoff.pendingForLiveRoute())
+        backoff.coreReady()
+        assertFalse(backoff.pending())
+        repeat(3) { backoff.exhausted(30_001) }
+        assertTrue(backoff.pendingForLiveRoute())
+        assertFalse(backoff.due(60_000))
+        assertTrue(backoff.due(60_001))
+    }
+
     @Test fun confirmedUnreadyOpenConnectCanProbeReserveWithoutThreeCheckCycles() {
         assertTrue(WatchdogRecoveryPolicy.canProbeReserveEarly("openconnect", WatchdogProbeResult.NoResponse,
             WatchdogProbeResult.Reachable, false, 10_000, true))
@@ -54,7 +67,8 @@ class WatchdogRecoveryPolicyTest {
         assertFalse(observation.current(id, 81_001))
         assertFalse(observation.current(id, 999))
         listOf(id.copy(owner = Any()), id.copy(profile = 3), id.copy(selector = "other"), id.copy(selection = "other"),
-            id.copy(node = "other"), id.copy(generation = 3), id.copy(network = Any())).forEach { assertFalse(observation.current(it, 2000)) }
+            id.copy(node = "other"), id.copy(generation = 3), id.copy(network = Any()), id.copy(physicalPath = Any()))
+            .forEach { assertFalse(observation.current(it, 2000)) }
     }
     @Test fun acknowledgingOwnSelectionStillRequiresSameSessionProfileAndDeadline() {
         val id = WatchdogIdentity(Any(), 1, "group", "old", "old", 2)

@@ -13,7 +13,7 @@ object WatchdogRecoveryPolicy {
 }
 
 data class WatchdogIdentity(val owner: Any, val profile: Long, val selector: String?, val selection: String?,
-    val node: String?, val generation: Long, val network: Any? = null)
+    val node: String?, val generation: Long, val network: Any? = null, val physicalPath: Any? = null)
 
 class WatchdogObservation(val identity: WatchdogIdentity, val startedAt: Long) {
     companion object { const val DEADLINE_MS = 80_000L }
@@ -35,6 +35,7 @@ class WatchdogRestartBackoff {
     private var exhausted = 0
     private var reloads = 0
     private var dueAt: Long? = null
+    private var requiresStoppedCore = false
     private var nextSearchAt = 0L
 
     @Synchronized fun exhausted(now: Long) {
@@ -45,13 +46,19 @@ class WatchdogRestartBackoff {
         if (++exhausted >= 3) scheduleIfIdle(now)
     }
 
-    @Synchronized fun scheduleIfIdle(now: Long): Boolean {
+    @Synchronized fun scheduleIfIdle(now: Long, stoppedCore: Boolean = false): Boolean {
         if (reloads >= MAX_RELOADS) return false
         if (dueAt == null) dueAt = now + (FIRST_RELOAD_DELAY_MS shl reloads)
+        if (stoppedCore) requiresStoppedCore = true
         return true
     }
 
     @Synchronized fun pending() = dueAt != null
+    @Synchronized fun pendingForLiveRoute() = dueAt != null && !requiresStoppedCore
+
+    @Synchronized fun coreReady() {
+        if (requiresStoppedCore) networkChanged()
+    }
     @Synchronized fun due(now: Long) = dueAt?.let { now >= it } == true
     @Synchronized fun maySearch(now: Long) = now >= nextSearchAt
 
@@ -59,12 +66,14 @@ class WatchdogRestartBackoff {
         reloads++
         exhausted = 0
         dueAt = null
+        requiresStoppedCore = false
     }
 
     /** A new network makes old probe results stale, but repeated handoffs do not grant more reloads. */
     @Synchronized fun networkChanged() {
         exhausted = 0
         dueAt = null
+        requiresStoppedCore = false
         nextSearchAt = 0L
     }
 
