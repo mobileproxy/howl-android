@@ -220,25 +220,15 @@ object ConnectivityWatchdog {
     // (плохой маршрут провайдера — сам узел при этом здоров). Тогда сторож уводит на КОНКРЕТНЫЙ
     // другой узел, а залипший кладёт в штрафной ящик. Подписка на группы даёт список узлов с
     // измеренными задержками и текущий выбор.
+    private val groupsLock = Any()
     private var groupsClient: CommandClient? = null
+    private var groupsHandler: GroupsHandler? = null
+    @Volatile private var groups: WatchdogGroups? = null
 
-    // Узлы группы автоподбора: тег → задержка (мс, 0 = не измерен/недоступен). Обновляется ядром.
-    @Volatile
-    private var autoNodes: List<Pair<String, Int>> = emptyList()
-
-    // Что автоподбор выбрал прямо сейчас.
-    @Volatile
-    private var autoSelected: String? = null
-
-    // На что указывает селектор — узел, через который ФАКТИЧЕСКИ идёт трафик. Именно с него
-    // уводим при залипании (см. комментарий в GroupsHandler о зацикливании карусели).
-    @Volatile
-    private var selectorSelected: String? = null
-
-    // Все узлы селектора (VLESS, Hysteria2, AmneziaWG) с измеренными задержками — запасной пул
-    // карусели, когда узлы автоподбора закончились.
-    @Volatile
-    private var selectorNodes: List<Pair<String, Int>> = emptyList()
+    private val selectorSelected get() = groups?.selection
+    private val selectorNodes get() = groups?.selector?.nodes.orEmpty()
+    private val autoSelected get() = groups?.auto?.selected
+    private val autoNodes get() = groups?.auto?.nodes.orEmpty()
 
     // History belongs to a session/config/network and manual intention, never to the singleton.
     // An old probe may still finish, but can only touch its old state object. Our acknowledged
@@ -293,9 +283,10 @@ object ConnectivityWatchdog {
     private fun now() = SystemClock.elapsedRealtime()
 
     private fun identity(): WatchdogIdentity {
+        val snapshot = groups
         val path = DefaultNetworkMonitor.currentPath
         return WatchdogIdentity(scope ?: this, Settings.selectedProfile, ProfileTags.selector,
-            selectorSelected, selectorSelected?.takeIf { it != ProfileTags.auto } ?: autoSelected, observationGeneration.get(),
+            snapshot?.selection, snapshot?.node, observationGeneration.get(),
             path.network, path)
     }
 
@@ -340,9 +331,6 @@ object ConnectivityWatchdog {
         counterIdentity = null
         trafficStalledSince = 0L
         recoveryState = null
-        autoNodes = emptyList()
-        autoSelected = null
-        selectorSelected = null
         lastCheckAt = 0L
         lastCheckEndedAt = 0L
         watchdogStartedAt = now()
@@ -402,8 +390,7 @@ object ConnectivityWatchdog {
         DefaultNetworkMonitor.clearPenalties()
         statusClient?.let { runCatching { it.disconnect() } }
         statusClient = null
-        groupsClient?.let { runCatching { it.disconnect() } }
-        groupsClient = null
+        stopGroupsMonitor()
         recoveryState = null
         networkJob = null
         remeasureJob = null
@@ -465,65 +452,66 @@ object ConnectivityWatchdog {
      * Нужна карусели узлов — чтобы при залипании увести на конкретный рабочий узел, а не
      * переспрашивать автоподбор (он вернёт тот же залипший).
      */
-    private fun startGroupsMonitor(currentScope: CoroutineScope) {
-        val client = CommandClient(currentScope, CommandClient.ConnectionType.Groups, GroupsHandler(currentScope), localOnly = true)
-        groupsClient = client
-        runCatching { client.connect() }
+    private fun startGroupsMonitor(owner: CoroutineScope) {
+        synchronized(groupsLock) {
+            if (scope !== owner || !owner.isActive || groupsClient != null) return
+            val handler = GroupsHandler(owner)
+            val client = CommandClient(owner, CommandClient.ConnectionType.Groups, handler, localOnly = true)
+            groupsHandler = handler
+            groupsClient = client
+            runCatching { client.connect() }
+        }
+    }
+
+    private fun stopGroupsMonitor(handler: GroupsHandler? = null) {
+        val client = synchronized(groupsLock) {
+            if (handler != null && groupsHandler !== handler) return
+            groupsHandler = null
+            groups = null
+            groupsClient.also { groupsClient = null }
+        }
+        client?.let { runCatching { it.disconnect() } }
     }
 
     private class GroupsHandler(private val owner: CoroutineScope) : CommandClient.Handler {
-        override fun updateGroups(newGroups: MutableList<OutboundGroup>) {
-            if (scope !== owner || !owner.isActive) return
-            val before = identity()
-            try {
-            // ★ На что реально указывает СЕЛЕКТОР — это и есть узел, через который идёт трафик.
-            // Раньше карусель считала текущим узлом выбор ГРУППЫ АВТОПОДБОРА, а это разные вещи:
-            // после первого же принудительного увода селектор смотрит на конкретный узел, а
-            // автоподбор продолжает показывать свой (самый быстрый по пробе). В журнале 30.07 это
-            // дало 25 одинаковых записей «увёл на NL (был DE)»: мы каждый раз «уводили» с DE, уже
-            // находясь на NL, — то есть НЕ УХОДИЛИ НИКУДА, и мёртвое соединение так и оставалось
-            // мёртвым до ручного переподключения.
-            ProfileTags.selector?.let { selectorTag ->
-                val selector = newGroups.firstOrNull { it.tag == selectorTag }
-                selectorSelected = selector?.selected?.takeIf { it.isNotBlank() }
+        private fun publish(snapshot: WatchdogGroups?) = synchronized(groupsLock) {
+            if (groupsHandler !== this || scope !== owner || !owner.isActive) return@synchronized
+            val before = groups
+            groups = snapshot
+            if (before?.selection != snapshot?.selection || before?.node != snapshot?.node ||
+                before?.exit != snapshot?.exit ||
+                before?.selector?.nodes?.isEmpty() != snapshot?.selector?.nodes?.isEmpty()) {
+                HealthRuntime.stop()
+                scheduleRouteRecheck()
+            }
+        }
 
-                // ★ Узлы ВСЕХ протоколов. В нашей подписке группа автоподбора состоит только из
-                // AmneziaWG (это осознанный приоритет против DPI), а VLESS и Hysteria2 лежат
-                // отдельно в селекторе — то есть доступны лишь вручную. Из-за этого карусель не
-                // могла уйти с ломающегося WG в принципе: в журнале 02–03.08 все 12 переключений
-                // были между тремя WG-узлами, и трижды сторож увёл ЧЕЛОВЕКА С РАБОТАЮЩЕГО VLESS
-                // на WG. Собираем полный список, чтобы было куда отступать.
-                val all = mutableListOf<Pair<String, Int>>()
-                if (selector != null) {
-                    val selectorItems = selector.items
-                    while (selectorItems.hasNext()) {
-                        val item = selectorItems.next()
-                        // Сама группа автоподбора — не узел, на неё уводить бессмысленно.
-                        if (item.tag != ProfileTags.auto && CheckTarget(item.tag, item.type).checkable) all.add(item.tag to item.urlTestDelay)
+        override fun onDisconnected() {
+            publish(null)
+            stopGroupsMonitor(this)
+        }
+
+        override fun onConnectionError(kind: CommandClient.ConnectionErrorKind, message: String) {
+            if (kind == CommandClient.ConnectionErrorKind.ConnectFailed) onDisconnected()
+        }
+
+        override fun updateGroups(newGroups: MutableList<OutboundGroup>) {
+            val selectorTag = ProfileTags.selector
+            val autoTag = ProfileTags.auto
+            fun read(tag: String?): WatchdogGroup? {
+                val group = newGroups.firstOrNull { it.tag == tag } ?: return null
+                val members = buildMap {
+                    val items = group.items
+                    while (items.hasNext()) {
+                        val item = items.next()
+                        put(item.tag, item.urlTestDelay.takeIf {
+                            item.tag != autoTag && CheckTarget(item.tag, item.type).checkable
+                        })
                     }
                 }
-                selectorNodes = all
+                return WatchdogGroup(group.selected.takeIf { it.isNotBlank() }, members)
             }
-
-            // Группа автоподбора — по тегу из конфига (у чужого профиля он другой).
-            val autoTag = ProfileTags.auto ?: return
-            val auto = newGroups.firstOrNull { it.tag == autoTag } ?: return
-            autoSelected = auto.selected.takeIf { it.isNotBlank() }
-            val nodes = mutableListOf<Pair<String, Int>>()
-            val items = auto.items
-            while (items.hasNext()) {
-                val item = items.next()
-                if (CheckTarget(item.tag, item.type).checkable) nodes.add(item.tag to item.urlTestDelay)
-            }
-            autoNodes = nodes
-            } finally {
-                val after = identity()
-                if (scope === owner && (before.selection != after.selection || before.node != after.node)) {
-                    // Revoke already-published evidence too, not only future late writes.
-                    HealthRuntime.stop()
-                    scheduleRouteRecheck()
-                }
-            }
+            publish(WatchdogGroups(selectorTag, autoTag, read(selectorTag), read(autoTag)))
         }
     }
 
@@ -649,6 +637,7 @@ object ConnectivityWatchdog {
      */
     fun pauseForReload(watchdog: Boolean = false) {
         observationGeneration.incrementAndGet()
+        stopGroupsMonitor()
         if (!watchdog) {
             activeCheck.get()?.cancel()
             restartBackoff.reset()
@@ -669,6 +658,7 @@ object ConnectivityWatchdog {
         recoveryState = null
         suspendedUntil = now() + SETTLE_AFTER_RELOAD_MS
         val owner = scope ?: return
+        startGroupsMonitor(owner)
         owner.launch {
             delay(SETTLE_AFTER_RELOAD_MS)
             if (owner === scope) checkGate?.request(if (watchdog) "core_recovery" else "core_reloaded")
@@ -761,7 +751,17 @@ object ConnectivityWatchdog {
                 restartCore(observation, ticket, requireStopped = true)
             return
         }
-        val vpnTarget = (autoNodes + selectorNodes).any { it.first == observation.identity.node }
+        if (coreReady == true && groups == null && observationCurrent(observation, ticket))
+            scope?.let(::startGroupsMonitor)
+        val snapshot = groups?.takeIf {
+            it.selectorTag == observation.identity.selector && it.selection == observation.identity.selection &&
+                it.node == observation.identity.node
+        }
+        if (snapshot?.exit == SelectedExit.Missing) {
+            recoverMissingExit(observation, ticket, recovery, snapshot, coreReady, state)
+            return
+        }
+        val vpnTarget = snapshot?.exit == SelectedExit.Checkable
         val preference = observation.identity.selector?.let { SelectionPreferenceRuntime.store.read(observation.identity.profile, it) }
         val preferredLeaf = preference?.target?.let { target ->
             if (target == ProfileTags.auto) autoSelected?.takeIf { leaf -> autoNodes.any { it.first == leaf } }
@@ -798,6 +798,7 @@ object ConnectivityWatchdog {
         if (selectedPathFailed && state != UnderlyingNetwork.CAPTIVE_PORTAL && physicalResult == null)
             physicalResult = probeRunner.run(PROBE_TIMEOUT_MS.toLong()) { underlyingReachable(it) }
         if (!observationCurrent(observation, ticket)) return
+        if (groups?.exit != snapshot?.exit) return
         fun WatchdogProbeResult?.finding() = when (this) {
             WatchdogProbeResult.Reachable -> ProbeFinding.Responded
             WatchdogProbeResult.NoResponse -> ProbeFinding.Failed
@@ -1017,6 +1018,23 @@ object ConnectivityWatchdog {
         }
     }
 
+    private suspend fun recoverMissingExit(observation: WatchdogObservation, ticket: SoftSwitch.Ticket,
+        recovery: RecoveryState, snapshot: WatchdogGroups, coreReady: Boolean?, state: UnderlyingNetwork) {
+        consecutiveFailures = 0
+        recovery.recovering = false
+        if (!publishHealth(observation, ticket, HealthEvidence(captiveHint = state == UnderlyingNetwork.CAPTIVE_PORTAL,
+                selected = ProbeFinding.Unavailable, vpnTarget = false))) return
+        if (!snapshot.canSearchMissingExit(coreReady, state == UnderlyingNetwork.CAPTIVE_PORTAL, NodeSites.current.keys) ||
+            now() - recovery.lastHealAt < MIN_HEAL_INTERVAL_MS) return
+        if (probeRunner.run(PROBE_TIMEOUT_MS.toLong()) { underlyingReachable(it) } != WatchdogProbeResult.Reachable ||
+            !observationCurrent(observation, ticket) || groups?.exit != SelectedExit.Missing) return
+
+        recovery.lastHealAt = now()
+        appendLog("routeRecovery=SELECTED_EXIT_MISSING")
+        // A missing route alone is not evidence that a running core should be restarted.
+        recoverServers(observation, ticket, allowCoreRestart = false, missingExit = true)
+    }
+
     /** Two fresh failures through the selected endpoint cannot be masked by old-flow traffic. */
     private suspend fun recoverEarly(observation: WatchdogObservation, ticket: SoftSwitch.Ticket,
         protocol: String?, selected: WatchdogProbeResult, physical: WatchdogProbeResult, restrictedNetwork: Boolean,
@@ -1072,9 +1090,10 @@ object ConnectivityWatchdog {
     /** An acknowledged selector command only changes the destination of new flows. */
     private suspend fun selectAndVerify(observation: WatchdogObservation, ticket: SoftSwitch.Ticket,
         target: String, delayMs: Int, expectedLeaf: String = target, eligible: () -> Boolean = { true },
-        rollback: Boolean = false): WatchdogProbeResult {
+        rollback: Boolean = false, allowUnselected: Boolean = false): WatchdogProbeResult {
         val selector = observation.identity.selector ?: return WatchdogProbeResult.Unavailable
-        val from = observation.identity.selection ?: return WatchdogProbeResult.Unavailable
+        val from = observation.identity.selection
+        if (from == null && !allowUnselected) return WatchdogProbeResult.Unavailable
         val choices = SoftSwitching.choices
         val command = LibboxSelectionTransport.create(null)
         val result = choices.select(ticket, target, from, { selectorSelected },
@@ -1084,8 +1103,14 @@ object ConnectivityWatchdog {
             })
         if (result != SwitchOutcome.Switched || !sameSession(observation, ticket))
             return WatchdogProbeResult.Unavailable
-        if (selectorSelected != from && selectorSelected != target) return WatchdogProbeResult.Unavailable
-        selectorSelected = target
+        synchronized(groupsLock) {
+            val snapshot = groups ?: return WatchdogProbeResult.Unavailable
+            val group = snapshot.selector ?: return WatchdogProbeResult.Unavailable
+            if (!sameSession(observation, ticket) || snapshot.selectorTag != selector ||
+                (group.selected != from && group.selected != target) || target !in group.members)
+                return WatchdogProbeResult.Unavailable
+            groups = snapshot.copy(selector = group.copy(selected = target))
+        }
         val expected = observation.identity.copy(selection = target, node = expectedLeaf)
         if (identity() != expected) return WatchdogProbeResult.Unavailable
         val confirmation = WatchdogObservation(expected, observation.startedAt)
@@ -1097,7 +1122,8 @@ object ConnectivityWatchdog {
             val routed = async { currentRouteHttp() }
             selected.await() to routed.await()
         }
-        if (!observationCurrent(confirmation, ticket)) return WatchdogProbeResult.Unavailable
+        if (!observationCurrent(confirmation, ticket) || groups?.exit != SelectedExit.Checkable)
+            return WatchdogProbeResult.Unavailable
         val verified = routeResult(native, http)
         val health = HealthRuntime.monitor.begin(HealthContext(expected.owner, expected.profile, expected.generation,
             expected.selector, expected.node, expected.network, ticket.revision))
@@ -1134,7 +1160,8 @@ object ConnectivityWatchdog {
         }
     }
 
-    private suspend fun recoverServers(observation: WatchdogObservation, ticket: SoftSwitch.Ticket, allowCoreRestart: Boolean) {
+    private suspend fun recoverServers(observation: WatchdogObservation, ticket: SoftSwitch.Ticket,
+        allowCoreRestart: Boolean, missingExit: Boolean = false) {
         val recovery = recoveryFor(observation, ticket) ?: return
         if (allowCoreRestart && restartBackoff.pendingForLiveRoute()) {
             if (restartBackoff.due(now())) restartCore(observation, ticket)
@@ -1151,12 +1178,13 @@ object ConnectivityWatchdog {
         // Profiles in this branch have no stable city ID. A structured location label is the fallback.
         val city = preferredNode?.let(NodeSites::label)?.takeIf { it.isNotEmpty() }
         val preferredProtocol = preferredNode?.let(sites::get)?.proto
-        val eligible = selectorNodes.filter { it.first != initial && it.first != id.selection && it.first in sites }
+        val eligible = selectorNodes.filter { (missingExit || it.first != initial) && it.first != id.selection && it.first in sites }
         val sameCity = eligible.map { it.first }.filter { tag ->
             city != null && preferredProtocol != null && NodeSites.label(tag) == city && sites[tag]?.proto != preferredProtocol
         }.toSet()
         var expectedRoute = id
-        fun currentRoute() = observationCurrent(WatchdogObservation(expectedRoute, observation.startedAt), ticket)
+        fun currentRoute() = observationCurrent(WatchdogObservation(expectedRoute, observation.startedAt), ticket) &&
+            (!missingExit || expectedRoute != id || groups?.exit == SelectedExit.Missing)
         val order = WatchdogRules.order(eligible, sites, listOfNotNull(initial))
             .filterNot { it in recovery.visitedReserves }.sortedBy { it in recovery.attemptedReserves }
         val untouched = order.filterNot { it in recovery.unconfirmedReserves }
@@ -1176,7 +1204,10 @@ object ConnectivityWatchdog {
             },
             apply = { candidate ->
                 val result = selectAndVerify(WatchdogObservation(expectedRoute, observation.startedAt), ticket,
-                    candidate.tag, candidate.delay!!)
+                    candidate.tag, candidate.delay!!, eligible = {
+                        selectorNodes.any { it.first == candidate.tag } &&
+                            (!missingExit || selectorSelected == candidate.tag || currentRoute())
+                    }, allowUnselected = missingExit)
                 val applied = expectedRoute.copy(selection = candidate.tag, node = candidate.tag)
                 if (identity() == applied && sameSession(observation, ticket)) expectedRoute = applied
                 else if (result == WatchdogProbeResult.Unavailable && currentRoute())

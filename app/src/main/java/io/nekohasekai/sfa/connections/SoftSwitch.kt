@@ -32,7 +32,7 @@ class SoftSwitch(private val probeBudgetMs: Long = 9000) {
         if (!ticket.manual && valid(ticket)) action()
     }
 
-    suspend fun select(ticket: Ticket, target: String, expected: String, current: () -> String?,
+    suspend fun select(ticket: Ticket, target: String, expected: String?, current: () -> String?,
         stillCurrent: () -> Boolean = { true }, followLocalManualIntent: Boolean = false,
         probe: suspend (String) -> Int?, commit: suspend () -> Unit): SwitchOutcome {
         val followSelection = ticket.manual && followLocalManualIntent
